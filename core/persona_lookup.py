@@ -43,6 +43,23 @@ def match_personas(query: str, candidates, *, limit: int = 8) -> list[str]:
     return partial[:limit]
 
 
+def split_photo_target(text: str, known) -> tuple[str, str] | None:
+    """拆 `/imago photo [角色名] 描述`，返回 `(角色名, 描述)`；不成立时返回 None。
+
+    只有「首词与已知角色名完全一致、且后面还有描述」才算指定角色——描述恰好以角色名
+    开头（"角色甲在看书"）时宁可当描述，也不要悄悄换一个人出镜。这与合照客串同一套
+    全匹配规则：不做模糊替换。
+    """
+    value = str(text or "").strip()
+    head, _, rest = value.partition(" ")
+    name, description = head.strip(), rest.strip()
+    if not name or not description:
+        return None
+    if name not in set(known or ()):
+        return None
+    return name, description
+
+
 def allocate_reference_budget(budget: int, sizes, *, per_group_min: int = 1) -> list[int]:
     """把参考图名额按角色轮转分配，每个角色先拿 ``per_group_min`` 张再轮流补。
 

@@ -172,6 +172,22 @@ def reference_caption_user_prompt(scene_request: str) -> str:
     )
 
 
+def caption_speaker_note(subject_id: str, speaker_id: str) -> str:
+    """配文里「画面中的人不是说话人」时的补充说明；同一个人时返回空串。
+
+    指定角色出镜（`/imago photo 角色甲 ...`）时，图是角色甲、话是当前会话人设说的。
+    不加这句，模型容易用出镜角色的口吻写配文，群里就出现了两个人在说话。
+    """
+    subject = str(subject_id or "").strip()
+    speaker = str(speaker_id or "").strip()
+    if not subject or not speaker or subject == speaker:
+        return ""
+    return (
+        f"\n\n本轮画面里出镜的是「{subject}」，不是你本人。"
+        "配文仍用你自己的口吻；可以自然提到画面里的人，但不要以对方的口吻说话。"
+    )
+
+
 def caption_system_text(persona_prompt: str, has_images: bool, media: str = "") -> str:
     """配文 system prompt 正文：人设口吻 + 按结果区分图片说明。
 

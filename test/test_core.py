@@ -18,7 +18,7 @@ from imago.core.dedup import DEDUPE_WINDOW_SECONDS, is_duplicate_request
 from imago.core.errors import DuplicateImage, ProviderError, safe_creation_error_message
 from imago.core.images import shrink
 from imago.core.models import ImageInput, QuotaConfig, TaskState
-from imago.core.persona_lookup import allocate_reference_budget
+from imago.core.persona_lookup import allocate_reference_budget, split_photo_target
 from imago.core.security import (
     ensure_child, parse_extra_params, redact, redact_debug, safe_component,
 )
@@ -212,6 +212,30 @@ class PersonaLookupTests(unittest.TestCase):
                 self.assertEqual(allocate_reference_budget(budget, sizes), expected)
         self.assertEqual(allocate_reference_budget(4, [2, 2, 2], per_group_min=2), [2, 2, 0])
         self.assertEqual(allocate_reference_budget(5, []), [])
+
+    def test_split_photo_target(self):
+        """测 `split_photo_target`：拆 `/imago photo [角色名] 描述`。
+
+        改错会怎样：把描述首词误当角色名会换一个人出镜；只有角色名时当成描述又会让人
+        以为指定没生效。两种都不报错，只是画错人。
+
+        覆盖分支：命中已知角色、首尾空白、首词不在名单、只有角色名、空串、纯空白。
+        """
+        known = ["角色甲", "角色乙"]
+        cases = [
+            ("角色甲 在海边看日落", ("角色甲", "在海边看日落")),
+            ("  角色乙   在跑步  ", ("角色乙", "在跑步")),
+            ("一个女孩在海边", None),
+            ("角色丙 在跑步", None),
+            ("角色甲", None),
+            ("角色甲    ", None),
+            ("", None),
+            ("   ", None),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(split_photo_target(text, known), expected)
+        self.assertIsNone(split_photo_target("角色甲 描述", []))
 
 
 class PersonaStoreTests(unittest.TestCase):

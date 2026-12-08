@@ -9,9 +9,15 @@
 """
 
 import asyncio
+import sys
+import types
 import unittest
+from unittest.mock import patch
 
-from imago.core.persona_resolve import SESSION_OVERRIDE_KEY, resolve_persona
+from imago.core import persona_resolve
+from imago.core.persona_resolve import (
+    PERSONA_OVERRIDE_KEYS, SESSION_OVERRIDE_KEY, resolve_persona,
+)
 
 
 class _Overrides:
@@ -192,6 +198,99 @@ class PersonaResolveTests(unittest.TestCase):
                 self.assertEqual(len(manager.received), 1, f"{label}: 应只成功解析一次")
                 got_legacy_kwarg = "conversation_persona_id" in manager.received[0]
                 self.assertEqual(got_legacy_kwarg, expects_legacy_kwarg, label)
+
+
+
+def _fake_module_tree(get_overrides):
+    """注入 astrbot / astrbot.core / astrbot.core.session_overrides 三层假模块。"""
+    astrbot = types.ModuleType("astrbot")
+    core = types.ModuleType("astrbot.core")
+    session_overrides = types.ModuleType("astrbot.core.session_overrides")
+    session_overrides.get_overrides = get_overrides
+    astrbot.core = core
+    core.session_overrides = session_overrides
+    return {
+        "astrbot": astrbot,
+        "astrbot.core": core,
+        "astrbot.core.session_overrides": session_overrides,
+    }
+
+
+class OverrideReaderTests(unittest.TestCase):
+    def test_override_reader(self):
+        """测 `_override_reader`：挑会话覆盖的读取入口。
+
+        改错会怎样：模块路径写错（少一层包名、函数名写错）会一路 ImportError，
+        永远退回 acm 兜底；而 4.30 的 acm 上没有 get_overrides，于是「会话强制
+        人格」这条保护静默失效——线上完全看不出来。
+
+        覆盖分支：宿主有 session_overrides（模块函数优先）、只有 acm 方法、
+        两者都没有。
+        """
+        async def fake_get_overrides(umo):
+            return {}
+
+        class WithAcm:
+            class acm:
+                @staticmethod
+                async def get_overrides(umo):
+                    return {}
+
+        with patch.dict(sys.modules, _fake_module_tree(fake_get_overrides)):
+            self.assertIs(persona_resolve._override_reader(None), fake_get_overrides)
+
+        # 没有 session_overrides 模块时退到 acm.get_overrides
+        with patch.dict(sys.modules, {"astrbot.core.session_overrides": None}):
+            reader = persona_resolve._override_reader(WithAcm())
+        self.assertTrue(callable(reader))
+        self.assertIsNot(reader, fake_get_overrides)
+
+        # 两样都没有 → None
+        with patch.dict(sys.modules, {"astrbot.core.session_overrides": None}):
+            self.assertIsNone(persona_resolve._override_reader(object()))
+
+
+class SessionOverrideTests(unittest.TestCase):
+    def test_session_override_persona_id(self):
+        """测 `_session_override_persona_id`：从宿主读出会话级强制人格。
+
+        改错会怎样：读不到就返回 None，上层于是认为「没有会话强制」，对话里的旧
+        persona 就能顶掉用户在会话里强制的人设，而且不报错。
+
+        覆盖分支：两个键名、容器形态 `{"overrides": {...}}`、值非字符串/空白、
+        返回非 dict、读取抛异常、reader 不存在。
+        """
+        primary, secondary = PERSONA_OVERRIDE_KEYS
+
+        def run(raw_or_exc, *, reader=True):
+            async def fake_read(umo):
+                if isinstance(raw_or_exc, Exception):
+                    raise raw_or_exc
+                return raw_or_exc
+
+            reader_fn = fake_read if reader else None
+            with patch.object(persona_resolve, "_override_reader", lambda manager: reader_fn):
+                return asyncio.run(persona_resolve._session_override_persona_id(None, "umo"))
+
+        cases = [
+            ({primary: "persona_alt"}, "persona_alt"),
+            ({secondary: "persona_alt"}, "persona_alt"),
+            ({secondary: " persona_alt  "}, "persona_alt"),
+            ({"overrides": {primary: "persona_alt"}}, "persona_alt"),
+            ({"overrides": {secondary: "persona_alt"}}, "persona_alt"),
+            ({primary: ""}, None),
+            ({primary: "   "}, None),
+            ({primary: 123}, None),
+            ({}, None),
+            (["not", "a", "dict"], None),
+            (RuntimeError("boom"), None),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(run(raw), expected)
+
+        # reader 拿不到（旧版宿主）→ None
+        self.assertIsNone(run({primary: "persona_alt"}, reader=False))
 
 
 if __name__ == "__main__":

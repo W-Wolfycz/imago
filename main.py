@@ -40,7 +40,9 @@ from .core.errors import (
 from .core.models import DrawTask, GenerationRequest, ImageInput, ImageResult, TaskStage, TaskState
 from .core.network import fetch_reference, materialize_result
 from .core.persona_resolve import resolve_persona
-from .core.persona_lookup import companion_capacity, match_personas, suggest_personas
+from .core.persona_lookup import (
+    companion_capacity, match_personas, split_photo_target, suggest_personas,
+)
 from .core.images import REFERENCE_MIME, is_animated, shrink
 from .core.references import ReferencePlanner, quoted_reply_missing_images
 from .core.prompting import (
@@ -50,6 +52,7 @@ from .core.prompting import (
     SUMMARY_SYSTEM,
     VISION_SYSTEM,
     caption_system_text,
+    caption_speaker_note,
     compose_persona_prompt,
     merge_camera_request,
     optimizer_system,
@@ -73,14 +76,14 @@ from .services.quota_store import QuotaStore, terminal_refund_amount
 from .services.scheduler import TaskScheduler
 
 PENDING_DRAW = "🎨 收到灵感，正在绘制，请稍后…… ✨"
-PENDING_PHOTO = "📸 正在为当前人设「{persona}」拍摄，请稍后……"
+PENDING_PHOTO = "📸 正在为「{persona}」拍摄，请稍后……"
 # 事件阶段（命令/工具处理链内）远程参考图下载的总时长上限。会话层
 # ClientTimeout(total=None, connect=15) 没有读超时，必须在此兜底，避免
 # stalling 服务器把命令处理器挂死；后台任务路径由任务总超时兜底。
 FOREGROUND_REFERENCE_TIMEOUT = 30.0
 
 
-@register("imago", "Wolfycz", "异步图片生成与 Persona 素材管理", "1.4.2")
+@register("imago", "Wolfycz", "异步图片生成与 Persona 素材管理", "1.4.3")
 class Imago(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
@@ -1282,11 +1285,22 @@ class Imago(Star):
         独立 llm_generate 请求不经过 CM 的 hook，CM 不会向本请求注入通用规则，
         必须自带轻量复述。
         """
-        persona_prompt = (task.persona_prompt or "").strip()
-        persona_source = "task" if persona_prompt else ""
+        # 配文口吻永远跟着「当前会话人设」：指定角色出镜时图是别人、话仍由本尊说，
+        # 否则群里会出现两个人在说话。会话人设取不到时才退回出镜角色的 prompt。
+        platform_name = ""
+        event = task.runtime.get("source_event")
+        getter = getattr(event, "get_platform_name", None)
+        if callable(getter):
+            try:
+                platform_name = getter() or ""
+            except Exception as exc:
+                logger.debug("[Imago] 取平台名失败 type=%s", type(exc).__name__)
+                platform_name = ""
+        speaker_id, persona_prompt = await self._session_persona(task.umo, platform_name)
+        persona_source = "session" if persona_prompt else ""
         if not persona_prompt:
-            persona_prompt = await self._session_persona_prompt(task)
-            persona_source = "session" if persona_prompt else "none"
+            persona_prompt = (task.persona_prompt or "").strip()
+            persona_source = "task" if persona_prompt else "none"
         self._debug(
             "%s task=%s 配文system 人设来源=%s persona_len=%d cm_contexts=%s has_images=%s",
             self._log_prefix(task.runtime.get("source_event")),
@@ -1297,6 +1311,7 @@ class Imago(Star):
             has_images,
         )
         base = caption_system_text(persona_prompt, has_images, media)
+        base += caption_speaker_note(task.persona_id, speaker_id)
         if cm_contexts:
             # 上下文里会出现 ChatMemory 注入的结构化元数据标签：只提示模型
             # 它们是语境元数据、不是对话内容，避免把标签当成人设或用户发言。
@@ -1810,6 +1825,7 @@ class Imago(Star):
             "- /imago draw <画面描述>  普通绘图或参考图改图",
             "- /画 <画面描述>  普通绘图快捷入口",
             "- /imago photo <画面要求>  让当前人设出镜",
+            "- /imago photo <角色名> <画面要求>  指定角色出镜（/拍照 不支持该写法）",
             "- /拍照 <画面要求>  人设出镜快捷入口",
             "",
             "[任务与额度]",
@@ -1872,12 +1888,31 @@ class Imago(Star):
 
     @imago_group.command("photo")
     async def photo_command(self, event: AstrMessageEvent, action: GreedyStr):
+        """`/imago photo <描述>` 用当前会话人设；`/imago photo <角色名> <描述>` 指定角色。"""
         try:
-            resolved_persona = await self._resolve_persona(event)
-            await self._submit(event, action, persona=True, resolved_persona=resolved_persona)
-            yield event.plain_result(PENDING_PHOTO.format(persona=resolved_persona[0]))
+            persona_id, prompt, description = await self._parse_photo_target(action, event)
+            await self._submit(
+                event, description, persona=True, resolved_persona=(persona_id, prompt),
+            )
+            yield event.plain_result(PENDING_PHOTO.format(persona=persona_id))
         except Exception as exc:
             yield event.plain_result(f"无法创建任务：{self._safe_creation_error(exc)}")
+
+    async def _parse_photo_target(self, action: str, event) -> tuple[str, str, str]:
+        """把 `/imago photo [角色名] 描述` 拆成 `(persona_id, prompt, 描述)`。
+
+        首词与已知角色名**完全匹配**、且后面还有描述时才当角色名（与合照客串同一套
+        全匹配规则）；否则整串都是描述，沿用当前会话人设。
+
+        不做模糊替换：描述恰好以角色名开头时宁可当描述，也不要悄悄换成另一个角色出镜。
+        """
+        text = str(action or "").strip()
+        picked = split_photo_target(text, await self.list_character_ids())
+        if picked:
+            name, description = picked
+            return name, await self.get_persona_prompt(name), description
+        persona_id, prompt = await self._resolve_persona(event)
+        return persona_id, prompt, text
 
     @filter.command("画")
     async def draw_shortcut(self, event: AstrMessageEvent, prompt: GreedyStr):
@@ -1885,7 +1920,17 @@ class Imago(Star):
 
     @filter.command("拍照")
     async def photo_shortcut(self, event: AstrMessageEvent, action: GreedyStr):
-        async for result in self.photo_command(event, action): yield result
+        """中文快捷指令：固定用当前会话人设，**不**解析角色名。
+
+        指定角色走 `/imago photo <角色名> <画面要求>`；这里保持单一用法，
+        用户打「拍照 角色甲 在海边」时整句都是画面描述。
+        """
+        try:
+            persona_id, prompt = await self._resolve_persona(event)
+            await self._submit(event, action, persona=True, resolved_persona=(persona_id, prompt))
+            yield event.plain_result(PENDING_PHOTO.format(persona=persona_id))
+        except Exception as exc:
+            yield event.plain_result(f"无法创建任务：{self._safe_creation_error(exc)}")
 
     async def _upload_references(self, event: AstrMessageEvent, persona_id: str) -> int:
         """把本条消息（或引用消息）里的图片存进指定角色，返回张数。"""
@@ -2076,6 +2121,11 @@ class Imago(Star):
 
         Args:
             action(string): 本轮动态画面需求：动作、场景、临时服饰、视角、构图、镜头和光线。
+                如果能从上下文里知道当前时间、天气、季节/节令、所在场所或日程状态，
+                建议一并写进画面（如「深夜」「清晨薄雾」「雨夜潮湿的玻璃」「梅雨季闷热」
+                「冬夜室内的暖光」），照片会更贴合当下的情境；用户本轮没有要求改变时间或
+                天气时，按已知情况写即可，不必默认成晴朗白天；上下文里没有这类信息时
+                不用编造，也不必为此向用户追问。
             count(int): 生成数量，范围 1-4。
             aspect_ratio(string): 可选宽高比，如 1:1、16:9。
             size(string): 可选尺寸；用户明确要求时才填，可填像素尺寸（1024x1024）或比例（1:1、3:4、16:9），插件原样透传、不做换算，拿不准就留空（不发送 size 字段，交图片模型自选）。

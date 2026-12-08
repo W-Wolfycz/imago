@@ -26,8 +26,13 @@ except ImportError:  # 纯逻辑测试环境
 import inspect
 from typing import Any
 
-# 4.30 起会话级强制人格在 config_overrides 里的键名
-SESSION_OVERRIDE_KEY = "agent.config.persona.persona_id"
+#: 4.29+ 会话级强制人格在 config_overrides 里的键名（两者都可能出现）。
+PERSONA_OVERRIDE_KEYS = (
+    "agent.config.persona.persona_id",
+    "agent.config.persona_id",
+)
+#: 兼容旧引用；等价于 PERSONA_OVERRIDE_KEYS[0]。
+SESSION_OVERRIDE_KEY = PERSONA_OVERRIDE_KEYS[0]
 
 
 def _lookup_persona(manager: Any, persona_id: str | None) -> Any | None:
@@ -55,22 +60,45 @@ def _accepts_conversation_persona_id(manager: Any) -> bool:
     return "conversation_persona_id" in params
 
 
+def _override_reader(manager: Any) -> Any | None:
+    """选一个能读会话覆盖的调用入口；读不到返回 None。
+
+    优先用宿主内部同源实现 `astrbot.core.session_overrides.get_overrides`——它与
+    `resolve_selected_persona` 读的是同一份数据；宿主没有该模块时退回
+    `manager.acm.get_overrides` 这种兼容实现。
+    """
+    try:
+        from astrbot.core.session_overrides import get_overrides  # type: ignore[import-not-found]
+    except Exception as exc:  # 更早的版本没有这个模块
+        logger.debug("[Imago] session_overrides 不可用 type=%s", type(exc).__name__)
+    else:
+        return get_overrides
+
+    getter = getattr(getattr(manager, "acm", None), "get_overrides", None)
+    return getter if callable(getter) else None
+
+
 async def _session_override_persona_id(manager: Any, umo: str) -> str | None:
-    """读 4.30 的会话级强制人格；读不到（旧版/结构变化/异常）一律当没有。"""
-    acm = getattr(manager, "acm", None)
-    getter = getattr(acm, "get_overrides", None)
-    if not callable(getter):
+    """读 4.29+ 的会话级强制人格；读不到（旧版/结构变化/异常）一律当没有。"""
+    reader = _override_reader(manager)
+    if reader is None:
         return None
     try:
-        overrides = await getter(str(umo))
+        raw = await reader(str(umo))
     except Exception as exc:
         # 读不到会话覆盖时按「没有强制人格」继续，不能因此崩掉整条出图链路
         logger.debug("[Imago] 读取会话 config_overrides 失败 type=%s", type(exc).__name__)
         return None
-    if not isinstance(overrides, dict):
+    if not isinstance(raw, dict):
         return None
-    value = overrides.get(SESSION_OVERRIDE_KEY)
-    return str(value) if value else None
+    # 有的版本返回 {"overrides": {...}}，有的直接返回 overrides 本体
+    overrides = raw.get("overrides") if isinstance(raw.get("overrides"), dict) else raw
+    for key in PERSONA_OVERRIDE_KEYS:
+        value = overrides.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
 
 
 async def resolve_persona(

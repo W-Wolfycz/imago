@@ -7,6 +7,7 @@ import unittest
 
 from imago.core.prompting import (
     BASIS_LABELS,
+    caption_speaker_note,
     compose_persona_prompt,
     provider_supports_image,
     resolve_style,
@@ -169,6 +170,24 @@ class StyleResolutionTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(resolve_style(configured, requested), expected)
         self.assertTrue(BASIS_LABELS)
+
+    def test_caption_speaker_note(self):
+        """测 `caption_speaker_note`：指定角色出镜时的配文补充说明。
+
+        改错会怎样：出镜角色和说话人不同时不加这句，配文会写成出镜角色的口吻，
+        群里看起来像两个人在说话（用户已明确反馈过一次）。
+
+        覆盖分支：同一人（空串）、出镜角色与会话人设不同、任一为空、首尾空白。
+        """
+        self.assertEqual(caption_speaker_note("角色甲", "角色甲"), "")
+        self.assertEqual(caption_speaker_note("", "角色甲"), "")
+        self.assertEqual(caption_speaker_note("角色甲", ""), "")
+        self.assertEqual(caption_speaker_note("  ", "  "), "")
+
+        note = caption_speaker_note("角色甲", "会话角色")
+        self.assertIn("角色甲", note)
+        self.assertIn("不是你本人", note)
+        self.assertIn("不要以对方的口吻", note)
 
 
 if __name__ == "__main__":
