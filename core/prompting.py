@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
 
 DEFAULT_OPTIMIZER_SYSTEM = """将本轮画面需求整理为准确、具体、可直接交给图片模型的提示词。保留用户明确指定的主体、数量、画面文字、动作、场景、服饰、视角、构图和风格，不得补写会改变用户意图的关键设定。"""
 
@@ -462,7 +469,9 @@ def optimizer_style_block(style: str) -> str:
     if style == "default":
         return f"\n\n风格预设：{STYLE_GUIDANCE['default']}"
     label = BASIS_LABELS.get(style)
-    if label is None:  # 未收录的值（配置层已保证不会出现）按通用口径处理
+    if label is None:
+        # 未收录的值意味着基准锁定失效、实际走通用口径；日志留痕，别只靠测试守
+        logger.warning("[Imago] 未收录的成像基准 %r，回落通用口径", style)
         return f"\n\n风格预设：{STYLE_GUIDANCE['default']}"
     return (
         f"\n\n本轮成像基准已固定为「{label}」，不得按用户措辞改换；"

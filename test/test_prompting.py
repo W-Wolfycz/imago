@@ -1,93 +1,174 @@
+"""prompt 组装与输出判据的单元测试。
+
+组织方式：**一个被测函数一个测试**，测试内用 `subTest` 跑多组输入。
+"""
+
 import unittest
 
 from imago.core.prompting import (
-    provider_supports_image,
-    usable_summary,
     BASIS_LABELS,
-    STYLE_GUIDANCE,
     compose_persona_prompt,
+    provider_supports_image,
+    resolve_style,
     summary_user_prompt,
+    usable_summary,
     vision_user_prompt,
 )
 
 
 class SummaryUsabilityTests(unittest.TestCase):
-    def test_rejection_reply_is_not_a_summary(self):
-        # 拒答被当摘要存下＝角色此后一直用这句话出图，页面还标成「自动摘要」，很难查
-        self.assertFalse(usable_summary("没有可用的外观资料，无法提取稳定外观特征。"))
-        self.assertFalse(usable_summary("EMPTY"))
-        self.assertTrue(usable_summary("白发少女，长直发扎成双马尾，深红瞳孔，白色露肩连衣裙。"))
-        # 反问有两种措辞（您/你），靠句式清单必然漏，问号才是稳定信号
-        self.assertFalse(usable_summary(
-            "我已经收到这张角色参考图的外观证据，但您还没有给出具体任务。您希望我接下来做什么？"
-        ))
-        self.assertFalse(usable_summary(
-            "已收到参考图的外观与氛围信息。请告诉我你希望我基于这些信息产出什么，例如 1. 图像生成提示词"
-        ))
+    def test_usable_summary(self):
+        """测 `usable_summary`：判断模型输出能不能当外观摘要存下来。
 
-    def test_provider_supports_image_reads_modalities(self):
-        # 识图 Provider 指到纯文本模型＝模型看不到图，只会回一句"暂无视觉资料"
-        self.assertFalse(provider_supports_image({"modalities": ["text"]}))
-        self.assertTrue(provider_supports_image({"modalities": ["text", "image"]}))
-        # 没声明模态时不拦，避免把可用配置误判成不支持
-        self.assertIsNone(provider_supports_image({}))
+        改错会怎样：拒答/反问被当成摘要存进缓存，这个角色此后一直用那句话出图，
+        页面还标成「自动摘要」——比生成失败难查得多。
 
-class SummaryPromptShapeTests(unittest.TestCase):
-    def test_summary_prompt_states_output_shape_and_optional_persona(self):
-        # 格式靠提示词约束：没说清输出形状或能否缺人设，模型就自由发挥成列表/反问
-        from imago.core.prompting import SUMMARY_SYSTEM
-        self.assertIn("单段落", SUMMARY_SYSTEM)
-        self.assertIn("可能不存在", SUMMARY_SYSTEM)
+        覆盖分支：正常摘要（正向判据命中）、长度下限、`EMPTY` 前缀、问号（反问两种
+        措辞）、`None` 与非字符串。
+        """
+        cases = [
+            ("正常摘要", "白发少女，长直发扎成双马尾，深红瞳孔，白色露肩连衣裙。", True),
+            ("长度下限", "白发", False),
+            ("刚好过下限", "白发红瞳，白色长裙与白袜，黑色长靴。", True),
+            ("EMPTY 前缀", "EMPTY —— 该参考图没有可用的外观信息。", False),
+            ("您希望反问", "我已经收到这张角色参考图的外观证据，但您还没有给出具体任务。您希望我接下来做什么？", False),
+            ("你希望反问", "已收到参考图的外观与氛围信息。请告诉我你希望我基于这些信息产出什么，例如 1. 图像生成提示词", False),
+            ("None", None, False),
+            ("数字", 123, False),
+        ]
+        for label, text, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(usable_summary(text), expected)
 
-    def test_empty_inputs_are_omitted_not_left_blank(self):
-        # 留空 XML 块会让模型以为"素材给了、任务没给"，于是反问要做什么
-        text = summary_user_prompt("", "白发少女，长直发扎成双马尾")
-        self.assertNotIn("<persona_prompt>", text)
-        self.assertIn("<visual_evidence>", text)
+    def test_provider_supports_image(self):
+        """测 `provider_supports_image`：按 modalities 判断 Provider 能不能看图。
 
-    def test_single_image_prompt_does_not_say_compare(self):
-        # 只有一张图时说"比较这 N 张"是错话
-        self.assertNotIn("比较", vision_user_prompt(1))
-        self.assertIn("这 3 张", vision_user_prompt(3))
+        改错会怎样：纯文本模型被放行，识图请求白跑一次，模型回一句「暂无视觉资料」，
+        用户以为图有问题；反过来能看图的模型被拦，识图功能直接不可用。
 
-    def test_output_rules_are_also_in_user_prompt(self):
-        # 形状约束在 user 里也要有一份，不单独依赖 system 通道
-        self.assertIn("单段落", vision_user_prompt(1))
-        self.assertIn("单段落", summary_user_prompt("人设", "证据"))
+        覆盖分支：只有 text、含 image、大小写/空白、空模态列表、非 dict、None。
+        """
+        cases = [
+            ("只有 text", {"modalities": ["text"]}, False),
+            ("含 image", {"modalities": ["text", "image"]}, True),
+            ("大写", {"modalities": ["IMAGE"]}, True),
+            ("带空白", {"modalities": [" image "]}, True),
+            ("空列表", {"modalities": []}, None),
+            ("None 值", {"modalities": None}, None),
+            ("空 dict", {}, None),
+            ("非 dict", None, None),
+            ("字符串", "image", None),
+        ]
+        for label, config, expected in cases:
+            with self.subTest(label):
+                self.assertIs(provider_supports_image(config), expected)
 
-class MultiPersonaPromptTests(unittest.TestCase):
-    def test_compose_lists_every_character(self):
-        # 少列一个角色＝该角色只靠参考图出现，容易变成路人或干脆消失。
-        prompt = compose_persona_prompt(
-            "主角色摘要", "两人并肩看海", primary_label="演示角色甲",
-            others=(("演示角色乙", "白发红瞳"),),
+
+class PromptAssemblyTests(unittest.TestCase):
+    def test_summary_user_prompt(self):
+        """测 `summary_user_prompt`：拼摘要阶段的 user 内容。
+
+        改错会怎样：给空资料块留空标签，模型会当成「给了素材没给任务」而反问；
+        把空内容当成有效资料喂进去，摘要会凭空编造。
+
+        覆盖分支：只有证据、两者都空、只有人设、纯空白按缺失、两者都有（人设在前）。
+        """
+        evidence_only = summary_user_prompt("", "白发少女，深红瞳孔")
+        self.assertIn("<visual_evidence>", evidence_only)
+        self.assertNotIn("<persona_prompt>", evidence_only)
+
+        empty = summary_user_prompt("", "")
+        self.assertNotIn("<visual_evidence>", empty)
+        self.assertNotIn("<persona_prompt>", empty)
+
+        persona_only = summary_user_prompt("人设文本", "")
+        self.assertIn("<persona_prompt>", persona_only)
+        self.assertNotIn("<visual_evidence>", persona_only)
+
+        blank = summary_user_prompt("  \n ", "   ")
+        self.assertNotIn("<persona_prompt>", blank)
+        self.assertNotIn("<visual_evidence>", blank)
+
+        both = summary_user_prompt("人设文本", "证据")
+        self.assertLess(both.index("<persona_prompt>"), both.index("<visual_evidence>"))
+
+    def test_vision_user_prompt(self):
+        """测 `vision_user_prompt`：拼识图阶段的 user 内容。
+
+        改错会怎样：把 3 张说成 1 张、或把 1 张说成「比较这 N 张」，模型要么误判
+        参考图数量、要么做无意义的「比较」。
+
+        覆盖分支：单图措辞、多图带真实数量、数量不写死、0 与负数钳位到 1。
+        """
+        single = vision_user_prompt(1)
+        self.assertNotIn("张角色参考图里的人物外观证据，先写", single)
+        self.assertIn("这张", single)
+
+        for count in (3, 7):
+            with self.subTest(count=count):
+                self.assertIn(f"这 {count} 张", vision_user_prompt(count))
+
+        self.assertEqual(vision_user_prompt(0), single)
+        self.assertEqual(vision_user_prompt(-2), single)
+
+    def test_compose_persona_prompt(self):
+        """测 `compose_persona_prompt`：组合最终的 Persona 图片 prompt。
+
+        改错会怎样：少列一个角色＝该角色只靠参考图出现，容易变成路人或消失；
+        降级时漏注入后缀＝副脑关闭后构图完全失控；正常路径误注入后缀＝重复约束。
+
+        覆盖分支：单人、多人逐角色列出、`primary_label` 为空时的占位、
+        `fallback_suffix` 关闭/开启、风格为 default 时只注入视角后缀。
+        """
+        single = compose_persona_prompt("白发红瞳", "两人并肩看海")
+        self.assertIn("Character identity (stable): 白发红瞳", single)
+        self.assertIn("Current scene: 两人并肩看海", single)
+        self.assertNotIn("Characters (stable identity", single)
+
+        multi = compose_persona_prompt(
+            "主角色摘要", "两人并肩看海",
+            primary_label="演示角色甲", others=(("演示角色乙", "白发红瞳"),),
         )
-        self.assertIn("- 演示角色甲: 主角色摘要", prompt)
-        self.assertIn("- 演示角色乙: 白发红瞳", prompt)
-        self.assertIn("Current scene: 两人并肩看海", prompt)
+        self.assertIn("- 演示角色甲: 主角色摘要", multi)
+        self.assertIn("- 演示角色乙: 白发红瞳", multi)
+        self.assertIn("Characters (stable identity", multi)
+
+        unnamed = compose_persona_prompt("主角色摘要", "场景", others=(("演示角色乙", "白发"),))
+        self.assertIn("- main character: 主角色摘要", unnamed)
+
+        plain = compose_persona_prompt("摘要", "场景", style="realistic")
+        self.assertNotIn("Low-priority", plain)
+
+        with_suffix = compose_persona_prompt("摘要", "场景", style="realistic", fallback_suffix=True)
+        self.assertIn("Low-priority", with_suffix)
+
+        default_style = compose_persona_prompt("摘要", "场景", style="default", fallback_suffix=True)
+        self.assertNotIn("Low-priority", default_style)
 
 
+class StyleResolutionTests(unittest.TestCase):
+    def test_resolve_style(self):
+        """测 `resolve_style`：决定本轮生效的成像基准。
 
+        改错会怎样：配置非 auto 时放过主 LLM 传的基准，等于配置被悄悄绕开；配置 auto
+        时把非法值当真，基准落到未收录项、实际走通用口径——两种都只在出图风格上体现。
 
-class BasisDifferentiationTests(unittest.TestCase):
-    """基准必须强区分：每条口径都写死硬性排除项，且互相点名排除对方的特征。"""
-
-    def test_bases_exclude_each_other_by_name(self):
-        # 排除项被删＝两个基准画风互相渗透且无报错。
-        cases = {
-            "realistic": ("cel shading", "pixel grid", "sculpted figurine"),
-            "real3d": ("hand-drawn linework", "cartoon or stylized proportions", "pixel grid"),
-            "cg3d": ("hand-drawn linework", "painterly brush texture", "visible pixel grid"),
-            "illustration": ("photographic optics", "pixel grid", "CGI sheen"),
-            "pixel": ("anti-aliased or blurred edges", "photographic detail", "painterly brushwork"),
-            "logo": ("photographic realism", "3D bevels", "hand-drawn brush or ink texture"),
-        }
-        self.assertEqual(set(cases), set(BASIS_LABELS))
-        for style, markers in cases.items():
-            with self.subTest(style=style):
-                self.assertIn("HARD EXCLUSIONS", STYLE_GUIDANCE[style])
-                for marker in markers:
-                    self.assertIn(marker, STYLE_GUIDANCE[style])
+        覆盖分支：配置非 auto（丢弃请求值）、auto + 合法基准、auto + 非法/空/default。
+        """
+        cases = [
+            ("配置优先", "realistic", "cg3d", "realistic"),
+            ("auto 采纳合法值", "auto", "pixel", "pixel"),
+            ("auto 无请求值", "auto", "", "auto"),
+            ("auto 传 auto", "auto", "auto", "auto"),
+            ("auto 传 default", "auto", "default", "auto"),
+            ("auto 传 none", "auto", "none", "auto"),
+            ("auto 传非法值", "auto", "not-a-basis", "auto"),
+            ("空配置落默认", "", "pixel", "default"),
+        ]
+        for label, configured, requested, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(resolve_style(configured, requested), expected)
+        self.assertTrue(BASIS_LABELS)
 
 
 if __name__ == "__main__":

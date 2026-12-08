@@ -8,6 +8,14 @@
 
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+
 import hashlib
 
 # 触发消息 ID 不可用时的退化时间窗（秒）：同内容任务结束后仍在该窗口内视为重复。
@@ -50,6 +58,8 @@ def is_duplicate_request(
         try:
             created = float(record.get("created_at") or 0.0)
         except (TypeError, ValueError):
+            # 时间戳损坏会被当成"很久以前"，可能让判重失效
+            logger.debug("[Imago] 判重记录的时间戳无法解析，按 0 处理")
             created = 0.0
         if now - created <= window:
             return True

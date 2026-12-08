@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+
 import asyncio
 import random
 import time
@@ -217,6 +225,7 @@ class TaskScheduler:
                             task.errors.append(f"delivery:{error}")
         except asyncio.TimeoutError:
             task.state = TaskState.TIMED_OUT
+            logger.debug("[Imago] 任务排队超时 task=%s", task.id[:8])
             task.runtime.setdefault("generation_success", False)
             task.runtime.setdefault("usable_output_count", 0)
             # 供失败配文透传原因（脱敏后转述给用户）。
@@ -241,6 +250,10 @@ class TaskScheduler:
             task.state = TaskState.CANCELLED
             raise
         except Exception as exc:
+            logger.debug(
+                "[Imago] 任务执行异常 task=%s type=%s reason=%s",
+                task.id[:8], type(exc).__name__, str(exc)[:200],
+            )
             task.errors.append(type(exc).__name__)
             # 供失败配文透传原因：脱敏 + 截断，避免上游任意文本直接进 LLM 上下文。
             task.runtime["last_provider_error"] = redact_debug(str(exc))[:200] or type(exc).__name__
@@ -310,6 +323,10 @@ class TaskScheduler:
                 error = str(getattr(outcome, "error", "") or "")
                 task.errors.append(f"terminal_notice:{error or 'SendFailed'}")
         except Exception as exc:
+            logger.debug(
+                "[Imago] 终态通知失败 task=%s type=%s",
+                task.id[:8], type(exc).__name__,
+            )
             task.errors.append(f"terminal_notice:{type(exc).__name__}")
 
     async def _generate(self, task: DrawTask) -> list[ImageResult]:

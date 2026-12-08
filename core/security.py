@@ -4,7 +4,12 @@ import json
 import re
 from pathlib import Path
 
-SENSITIVE = re.compile(r"(?i)(api[_-]?key|authorization|token|secret|password)\s*[:=]\s*([^\s,;}]+)")
+# 值整体作为一个非捕获分支吃掉：引号包裹的可以含空格（`secret='a b'`），否则到空白/标点为止。
+# 不用捕获组是因为替换只取键名——值一律替换成 <redacted>。
+SENSITIVE = re.compile(
+    r"""(?i)["\']?(api[_-]?key|authorization|token|secret|password)["\']?"""
+    r"""\s*[:=]\s*(?:["\'][^"\'\n]*["\']|(?:Bearer\s+)?[^\s,;}\n]+)"""
+)
 EXTRA_KEY = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
 # 除凭据/网络键外，还必须拦截会覆盖请求保留字段的键：n/model/size/prompt/count
 # 可绕过 count 1-4 上限或覆盖节点配置，messages 可整体替换请求体。

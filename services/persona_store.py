@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+
 import hashlib
 import json
 import os
@@ -194,8 +202,11 @@ class PersonaStore:
         finally:
             try:
                 temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug(
+                    "[Imago] 清理临时文件失败 path=%s type=%s",
+                    temporary.name, type(exc).__name__,
+                )
 
     def get_primary_provider_id(self) -> str:
         try:
@@ -213,8 +224,11 @@ class PersonaStore:
         finally:
             try:
                 temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug(
+                    "[Imago] 清理临时文件失败 path=%s type=%s",
+                    temporary.name, type(exc).__name__,
+                )
 
     def get_summary(self, persona_id: str, prompt: str) -> dict | None:
         """取已保存的外观摘要。

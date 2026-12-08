@@ -1,3 +1,10 @@
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
 """ChatMemory takeover contexts 只读适配（模式参考 time_awareness）。
 
 只通过 ``context.get_registered_star`` 使用 ChatMemory 的公开实例 API，不直接导入
@@ -32,7 +39,9 @@ def _resolve_chat_memory(context: Any):
                 getattr(candidate, "build_takeover_contexts", None)
             ):
                 return candidate
-    except Exception:
+    except Exception as exc:
+        # 跨插件取实例失败：本轮不带 CM 上下文，出图本身不受影响
+        logger.debug("[Imago] 查找 chat_memory 插件失败 type=%s", type(exc).__name__)
         return None
     return None
 
@@ -63,7 +72,12 @@ async def load_chat_memory_context_state(
             conversation_id=conversation_id,
             persona_id=persona_id or "",
         )
-    except Exception:
+    except Exception as exc:
+        # 取上下文失败：按「没有可用上下文」继续，但要能查到是哪一类失败
+        logger.debug(
+            "[Imago] 读取 chat_memory 上下文失败 type=%s reason=%s",
+            type(exc).__name__, str(exc)[:200],
+        )
         return ChatMemoryContextState([])
     if contexts is None:
         return ChatMemoryContextState([])

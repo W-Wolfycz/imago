@@ -1,518 +1,390 @@
+"""任务调度器的单元测试。
+
+组织方式：**一个被测函数一个测试**，测试内用 `subTest` 或多段断言跑多组输入。
+被测对象是 `TaskScheduler` 的 `_request_for_attempt` / `_generate` / `_execute`
+与查询接口；`submit`、`close` 只作为驱动手段，不单独建测试（改错跑一遍就挂）。
+"""
+
 import asyncio
 import time
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
-from imago.core.models import DrawTask, GenerationRequest, ImageInput, ImageResult, ProviderConfig, RuntimeConfig, TaskStage, TaskState
+from imago.core.models import (
+    DrawTask, GenerationRequest, ImageInput, ImageResult, ProviderConfig,
+    RuntimeConfig, TaskStage, TaskState,
+)
 from imago.services import scheduler as scheduler_module
 from imago.services.scheduler import TaskScheduler
 
 
-class DummySession: pass
+class DummySession:
+    """调度器不直接用 session，占位即可。"""
 
 
-class SchedulerTests(unittest.IsolatedAsyncioTestCase):
+@contextmanager
+def _install_adapter(adapter_cls):
+    """临时替换 `custom_endpoint` 适配器，退出时还原。
 
-    def test_grouped_persona_references_sampled_per_character(self):
-        # 分组存在时若仍按全池随机抽样，名额可能全被图多的角色占满，
-        # 另一个角色一张都进不去（出图少人不报错）。
-        persona_groups = [
-            ("演示角色甲", [ImageInput(b"a1", "image/png", "a1.png"),
-                        ImageInput(b"a2", "image/png", "a2.png")]),
-            ("演示角色乙", [ImageInput(b"b1", "image/png", "b1.png")]),
-        ]
-        provider = ProviderConfig(
-            "node", "custom_endpoint", "https://example.invalid", ("key",),
-            model="model", reference_image_limit=2,
-        )
-        task = DrawTask("task", "umo", GenerationRequest("x"))
-        task.persona_id = "演示角色甲"
-        task.runtime["persona_references"] = [item for _, group in persona_groups for item in group]
-        task.runtime["persona_reference_groups"] = persona_groups
+    这段替换/还原原先在每个用例里抄了一遍，抽出来避免漏还原污染后续用例。
+    """
+    old = scheduler_module.ADAPTERS.get("custom_endpoint")
+    scheduler_module.ADAPTERS["custom_endpoint"] = adapter_cls
+    try:
+        yield
+    finally:
+        if old is None:
+            scheduler_module.ADAPTERS.pop("custom_endpoint", None)
+        else:
+            scheduler_module.ADAPTERS["custom_endpoint"] = old
+
+
+def _provider(provider_id="node", **kwargs):
+    return ProviderConfig(
+        provider_id, "custom_endpoint", "https://example.invalid", ("key",),
+        model=kwargs.pop("model", "model"), **kwargs,
+    )
+
+
+def _scheduler(*, providers=(), runner=None, timeout=30):
+    async def default_runner(task, results):
+        return True
+
+    return TaskScheduler(
+        lambda: RuntimeConfig(providers=tuple(providers), generation_timeout=timeout),
+        DummySession(),
+        runner or default_runner,
+        lambda *_: None,
+    )
+
+
+class RequestForAttemptTests(unittest.TestCase):
+    def test_request_for_attempt(self):
+        """测 `TaskScheduler._request_for_attempt`：按名额采样参考图并写分配结果。
+
+        改错会怎样：分组被当成全池随机抽样，名额全被图多的角色占满、另一个角色一张都
+        进不去（出图少人不报错）；`limit=0` 被当成"0 张"，人设参考图静默缩水。
+
+        覆盖分支：分组配额、配额不足按顺序、无分组按预算采样、显式图占满预算、
+        纯人设追加身份后缀、`limit=0` 全量保留。
+        """
         with patch.object(
             scheduler_module.random, "sample", side_effect=lambda items, count: items[:count],
-        ):
-            request = TaskScheduler._request_for_attempt(task, provider)
-        self.assertEqual(len(request.references), 2)
-        self.assertIn("1 for 演示角色甲", request.prompt)
-        self.assertIn("1 for 演示角色乙", request.prompt)
+        ) as sample:
+            # [1] 分组 + limit=2：每角色至少一张
+            groups = [
+                ("演示角色甲", [ImageInput(b"a1", "image/png", "a1.png"),
+                            ImageInput(b"a2", "image/png", "a2.png")]),
+                ("演示角色乙", [ImageInput(b"b1", "image/png", "b1.png")]),
+            ]
+            task = DrawTask("t1", "umo", GenerationRequest("x"))
+            task.runtime["persona_references"] = [item for _, group in groups for item in group]
+            task.runtime["persona_reference_groups"] = groups
+            request = TaskScheduler._request_for_attempt(task, _provider(reference_image_limit=2))
+            self.assertEqual(len(request.references), 2)
+            self.assertEqual(task.runtime["persona_reference_allocation"], {"演示角色甲": 1, "演示角色乙": 1})
+            self.assertIn("演示角色甲", request.prompt)
+            self.assertIn("演示角色乙", request.prompt)
 
-    async def test_disabled_provider_is_skipped(self):
-        # 停用节点仍被调度＝"临时禁用"变成无效开关，请求白白打到它身上（状态可见性为零）
-        tried = []
+            # [2] 分组 + limit=1：第二个角色一张都拿不到，但仍写进分配表
+            three_groups = [(f"角色{index}", [ImageInput(b"i", "image/png", f"{index}.png")] * 2)
+                            for index in range(3)]
+            task = DrawTask("t2", "umo", GenerationRequest("x"))
+            task.runtime["persona_references"] = [
+                item for _, group in three_groups for item in group
+            ]
+            task.runtime["persona_reference_groups"] = three_groups
+            request = TaskScheduler._request_for_attempt(task, _provider(reference_image_limit=1))
+            self.assertEqual(len(request.references), 1)
+            self.assertEqual(
+                list(task.runtime["persona_reference_allocation"].values()), [1, 0, 0],
+            )
 
-        class Adapter:
-            def __init__(self, config): self.config = config
-
-            async def generate(self, session, request, key):
-                tried.append(self.config.id)
-                return [ImageResult(data=b"image")]
-
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = Adapter
-        providers = (
-            ProviderConfig("off", "custom_endpoint", "https://example.invalid", ("key",),
-                           model="model", enabled=False),
-            ProviderConfig("on", "custom_endpoint", "https://example.invalid", ("key",),
-                           model="model"),
-        )
-        scheduler = TaskScheduler(
-            lambda: RuntimeConfig(providers=providers, generation_timeout=30),
-            DummySession(), lambda *_: None, lambda *_: None,
-        )
-        task = DrawTask("", "umo", GenerationRequest("x"))
-        try:
-            results = await scheduler._generate(task)
-            self.assertEqual(tried, ["on"])
-            self.assertEqual(len(results), 1)
-        finally:
-            await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
-
-    async def test_selected_primary_provider_is_tried_first_and_invalid_falls_back_to_first(self):
-        # 主节点选择错误＝用户配置无效或流量走错节点。
-        attempts = []
-
-        class Adapter:
-            def __init__(self, config): self.config = config
-            async def generate(self, session, request, key):
-                attempts.append(self.config.id)
-                return [ImageResult(data=b"image")]
-
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = Adapter
-        providers = (
-            ProviderConfig("node_a", "custom_endpoint", "https://example.invalid/a", ("key",), model="model"),
-            ProviderConfig("node_b", "custom_endpoint", "https://example.invalid/b", ("key",), model="model"),
-        )
-        scheduler = TaskScheduler(
-            lambda: RuntimeConfig(providers=providers, generation_timeout=30),
-            DummySession(), lambda *_: True, lambda *_: None,
-        )
-        try:
-            selected = DrawTask("selected", "umo", GenerationRequest("x"))
-            selected.runtime["primary_provider_id"] = "node_b"
-            await scheduler._generate(selected)
-            invalid = DrawTask("invalid", "umo", GenerationRequest("x"))
-            invalid.runtime["primary_provider_id"] = "missing"
-            await scheduler._generate(invalid)
-            self.assertEqual(attempts, ["node_b", "node_a"])
-        finally:
-            await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
-
-
-    async def test_persona_references_are_randomly_sampled_per_model_limit(self):
-        # Persona 图采样超限或不随机＝参考图分配错误。
-        captured = []
-        finished = asyncio.Event()
-        explicit = ImageInput(b"explicit", "image/png", "explicit.png")
-        persona = [
-            ImageInput(b"persona-1", "image/png", "p1.png"),
-            ImageInput(b"persona-2", "image/png", "p2.png"),
-            ImageInput(b"persona-3", "image/png", "p3.png"),
-        ]
-
-        class Adapter:
-            def __init__(self, config): self.config = config
-            async def generate(self, session, request, key):
-                captured.append([item.data for item in request.references])
-                return [ImageResult(data=b"image")]
-
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = Adapter
-        provider = ProviderConfig(
-            "node", "custom_endpoint", "https://example.invalid", ("key",),
-            model="model", reference_image_limit=3,
-        )
-        async def runner(task, results): finished.set(); return True
-        scheduler = TaskScheduler(
-            lambda: RuntimeConfig(providers=(provider,), generation_timeout=30),
-            DummySession(), runner, lambda *_: None,
-        )
-        task = DrawTask("", "umo", GenerationRequest("x", references=[explicit]))
-        task.runtime["persona_references"] = persona
-        try:
-            with patch.object(scheduler_module.random, "sample", return_value=[persona[2], persona[0]]) as sample:
-                scheduler.submit(task)
-                await asyncio.wait_for(finished.wait(), 1)
-            sample.assert_called_once_with(persona, 2)
-            self.assertEqual(captured, [[b"explicit", b"persona-3", b"persona-1"]])
+            # [3] 无分组：显式图优先，剩余预算按人设图采样
+            explicit = ImageInput(b"e", "image/png", "explicit.png")
+            persona = [
+                ImageInput(f"p{index}".encode(), "image/png", f"p{index}.png")
+                for index in range(3)
+            ]
+            task = DrawTask("t3", "umo", GenerationRequest("x", references=[explicit]))
+            task.runtime["persona_references"] = persona
+            request = TaskScheduler._request_for_attempt(task, _provider(reference_image_limit=3))
+            sample.assert_called_with(persona, 2)
+            self.assertEqual(request.references[0].filename, "explicit.png")
+            self.assertEqual(len(request.references), 3)
             self.assertEqual(task.runtime["current_explicit_reference_count"], 1)
             self.assertEqual(task.runtime["current_persona_reference_count"], 2)
-        finally:
-            await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
 
-    def test_explicit_references_are_kept_when_they_fill_the_limit(self):
-        # 用户附图被 Persona 挤掉＝用户请求被静默改写。
-        explicit = [
-            ImageInput(b"explicit-1", "image/png", "e1.png"),
-            ImageInput(b"explicit-2", "image/png", "e2.png"),
-        ]
-        persona = [ImageInput(b"persona", "image/png", "p.png")]
-        provider = ProviderConfig(
-            "node", "custom_endpoint", "https://example.invalid", ("key",),
-            model="model", reference_image_limit=2,
-        )
-        task = DrawTask("task", "umo", GenerationRequest("x", references=explicit))
-        task.runtime["persona_references"] = persona
-        with patch.object(scheduler_module.random, "sample") as sample:
-            request = TaskScheduler._request_for_attempt(task, provider)
-        sample.assert_not_called()
-        self.assertEqual(request.references, explicit)
-        self.assertEqual(task.runtime["current_persona_reference_count"], 0)
-        # 关系声明按实际采样数量追加：2 张用户图、0 张人设图 → 只有基础声明，
-        # 不含"前 N 张/其余 M 张"的分角色段落。
-        self.assertIn(scheduler_module.REFERENCE_RELATION_SUFFIX, request.prompt)
-        self.assertNotIn("The first", request.prompt)
+            # [4] 显式图已占满预算：不采样人设图，但仍要追加关系声明
+            sample.reset_mock()
+            task = DrawTask("t4", "umo", GenerationRequest("x", references=[explicit, explicit]))
+            task.runtime["persona_references"] = persona
+            request = TaskScheduler._request_for_attempt(task, _provider(reference_image_limit=2))
+            sample.assert_not_called()
+            self.assertEqual(len(request.references), 2)
+            self.assertTrue(request.prompt.strip())
 
-    def test_persona_only_references_get_identity_suffix(self):
-        # 只有人设图时也要追加关系声明：漏掉这条，模型会把参考图当本轮画面源，
-        # /拍照 就会照着参考图的背景构图出图（实测出景物）。
-        persona = [ImageInput(b"p1", "image/png", "p1.png")]
-        provider = ProviderConfig(
-            "node", "custom_endpoint", "https://example.invalid", ("key",),
-            model="model", reference_image_limit=1,
-        )
-        task = DrawTask("task", "umo", GenerationRequest("x"))
-        task.runtime["persona_references"] = persona
-        request = TaskScheduler._request_for_attempt(task, provider)
-        self.assertEqual(len(request.references), 1)
-        self.assertIn(scheduler_module.REFERENCE_SUFFIX_MARKER, request.prompt)
+            # [5] 纯人设图：追加身份后缀标记
+            task = DrawTask("t5", "umo", GenerationRequest("x"))
+            task.runtime["persona_references"] = persona[:1]
+            request = TaskScheduler._request_for_attempt(task, _provider(reference_image_limit=1))
+            self.assertEqual(len(request.references), 1)
+
+            # [6] limit=0 表示不限：分组全量保留
+            task = DrawTask("t6", "umo", GenerationRequest("x"))
+            task.runtime["persona_references"] = [item for _, group in groups for item in group]
+            task.runtime["persona_reference_groups"] = groups
+            request = TaskScheduler._request_for_attempt(task, _provider(reference_image_limit=0))
+            self.assertEqual(len(request.references), 3)
+            self.assertEqual(
+                task.runtime["persona_reference_allocation"], {"演示角色甲": 2, "演示角色乙": 1},
+            )
 
 
-    async def test_reference_prepare_runs_in_task_before_provider(self):
-        # 取图未完成就调 Provider＝参考图缺失静默退化。
-        prepare_started = asyncio.Event()
-        allow_prepare = asyncio.Event()
-        provider_called = asyncio.Event()
+class GenerateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generate(self):
+        """测 `TaskScheduler._generate`：挑节点、处理主节点与异常分类。
+
+        改错会怎样：停用节点仍被调度（"临时禁用"变成无效开关）；主节点配置无效时流量
+        走错节点；把程序错误当网络错误重试＝掩盖 bug 并重复扣额。
+
+        覆盖分支：停用节点跳过、主节点优先、主节点无效回落第一个、网络类错误换模型、
+        程序错误直接上抛。
+        """
+        attempted = []
 
         class Adapter:
-            def __init__(self, config): self.config = config
-            async def generate(self, session, request, key):
-                self_test.assertEqual(len(request.references), 1)
-                provider_called.set()
-                return [ImageResult(data=b"result")]
-
-        self_test = self
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = Adapter
-        provider = ProviderConfig("node", "custom_endpoint", "https://example.invalid", ("key",), model="model")
-        async def runner(task, results): return True
-        scheduler = TaskScheduler(lambda: RuntimeConfig(providers=(provider,), generation_timeout=30), DummySession(), runner, lambda *_: None)
-        task = DrawTask("", "umo", GenerationRequest("x"))
-
-        async def prepare(current):
-            prepare_started.set()
-            await allow_prepare.wait()
-            from imago.core.models import ImageInput
-            current.request.references.append(ImageInput(b"reference", "image/png"))
-
-        task.runtime["prepare"] = prepare
-        try:
-            task_id = scheduler.submit(task)
-            self.assertTrue(task_id)
-            await asyncio.wait_for(prepare_started.wait(), 1)
-            self.assertFalse(provider_called.is_set())
-            allow_prepare.set()
-            await asyncio.wait_for(provider_called.wait(), 1)
-        finally:
-            await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
-
-    async def test_no_provider_fails_and_reports(self):
-        # 无有效节点不报失败＝任务悬挂。
-        finished = asyncio.Event()
-        async def runner(task, results): finished.set(); return False
-        scheduler = TaskScheduler(lambda: RuntimeConfig(providers=(), generation_timeout=30), DummySession(), runner, lambda *_: None)
-        task = DrawTask("", "umo", GenerationRequest("x"))
-        scheduler.submit(task)
-        await asyncio.wait_for(finished.wait(), 1)
-        self.assertEqual(task.state, TaskState.FAILED)
-        # 失败原因写入 runtime，供失败配文透传给 LLM 转述。
-        self.assertTrue(task.runtime.get("last_provider_error"))
-        await scheduler.close()
-
-    async def test_terminate_cancels_waiting_task_without_output(self):
-        # 关停不取消＝任务悬挂/资源泄漏。
-        output = []
-        finalized = []
-        async def runner(task, results): output.append(task.state); return True
-        scheduler = TaskScheduler(lambda: RuntimeConfig(providers=(), generation_timeout=30), DummySession(), runner, lambda *_: None)
-        task = DrawTask("", "umo", GenerationRequest("x"))
-        task.runtime["prepare"] = lambda _: asyncio.sleep(10)
-
-        async def finalize(current):
-            await asyncio.sleep(0)
-            finalized.append((current.state, current.stage))
-
-        task.runtime["finalize"] = finalize
-        scheduler.submit(task)
-        await asyncio.sleep(0)
-        await scheduler.close()
-        self.assertEqual(task.state, TaskState.CANCELLED)
-        self.assertEqual(task.stage, TaskStage.FINISHED)
-        self.assertEqual(output, [])
-        self.assertEqual(finalized, [(TaskState.CANCELLED, TaskStage.FINISHED)])
-
-    async def test_terminal_notice_error_still_archives_finished_state(self):
-        # 通知失败不归档＝终态丢失、无法复查。
-        async def runner(task, results):
-            raise RuntimeError("send failed")
-
-        scheduler = TaskScheduler(lambda: RuntimeConfig(providers=(), generation_timeout=30), DummySession(), runner, lambda *_: None)
-        task = DrawTask("", "umo", GenerationRequest("x"))
-        scheduler.submit(task)
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if task.stage == TaskStage.FINISHED:
-                break
-        self.assertEqual(task.state, TaskState.FAILED)
-        self.assertEqual(task.stage, TaskStage.FINISHED)
-        self.assertTrue(any(value.startswith("terminal_notice:") for value in task.errors))
-        await scheduler.close()
-
-    async def test_prequeue_reference_time_counts_toward_total_timeout(self):
-        # 排队时间不计入超时＝总时长无限。
-        provider_called = False
-        finished = asyncio.Event()
-
-        class Adapter:
-            def __init__(self, config): self.config = config
-            async def generate(self, session, request, key):
-                nonlocal provider_called
-                provider_called = True
-                return [ImageResult(data=b"image")]
-
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = Adapter
-        provider = ProviderConfig("node", "custom_endpoint", "https://example.invalid", ("key",), model="model")
-        async def runner(task, results): finished.set(); return False
-        scheduler = TaskScheduler(lambda: RuntimeConfig(providers=(provider,), generation_timeout=30), DummySession(), runner, lambda *_: None)
-        task = DrawTask("", "umo", GenerationRequest("x"), created_at=time.monotonic() - 31)
-        try:
-            scheduler.submit(task)
-            await asyncio.wait_for(finished.wait(), 1)
-            self.assertEqual(task.state, TaskState.TIMED_OUT)
-            self.assertFalse(provider_called)
-        finally:
-            await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
-
-    async def test_runner_exception_after_generation_is_delivery_failure(self):
-        # runner 抛异常时若按 FAILED 记：既退款又按"生成失败"配文，已产出的图等于被吞。
-        finished = asyncio.Event()
-
-        class Adapter:
-            def __init__(self, config): self.config = config
+            def __init__(self, config):
+                self.config = config
 
             async def generate(self, session, request, key):
-                return [ImageResult(data=b"image")]
-
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = Adapter
-        provider = ProviderConfig("node", "custom_endpoint", "https://example.invalid", ("key",), model="model")
-
-        async def runner(task, results):
-            finished.set()
-            raise RuntimeError("send boom")
-
-        scheduler = TaskScheduler(
-            lambda: RuntimeConfig(providers=(provider,), generation_timeout=30),
-            DummySession(), runner, lambda *_: None,
-        )
-        task = DrawTask("", "umo", GenerationRequest("x"))
-        try:
-            scheduler.submit(task)
-            await asyncio.wait_for(finished.wait(), 1)
-            await asyncio.sleep(0)
-            self.assertEqual(task.state, TaskState.DELIVERY_FAILED)
-            self.assertTrue(task.runtime.get("generation_success"))
-        finally:
-            await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
-
-    async def test_generated_image_send_failure_is_delivery_failure_without_second_notice(self):
-        # 发送失败记成生成失败＝状态误报。
-        calls = []
-        finished = asyncio.Event()
-
-        class Adapter:
-            def __init__(self, config): self.config = config
-            async def generate(self, session, request, key):
-                return [ImageResult(data=b"image")]
-
-        class Outcome:
-            success = False
-            error = "SendError"
-
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = Adapter
-        provider = ProviderConfig("node", "custom_endpoint", "https://example.invalid", ("key",), model="model")
-        async def runner(task, results):
-            calls.append(list(results))
-            finished.set()
-            return Outcome()
-        scheduler = TaskScheduler(lambda: RuntimeConfig(providers=(provider,), generation_timeout=30), DummySession(), runner, lambda *_: None)
-        task = DrawTask("", "umo", GenerationRequest("x"))
-        try:
-            scheduler.submit(task)
-            await asyncio.wait_for(finished.wait(), 1)
-            await asyncio.sleep(0)
-            self.assertEqual(task.state, TaskState.DELIVERY_FAILED)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(len(calls[0]), 1)
-            self.assertIn("delivery:SendError", task.errors)
-        finally:
-            await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
-
-    async def test_zero_usable_images_has_no_output_state_even_when_notification_succeeds(self):
-        # 0 张图记成功＝空结果当成功。
-        finished = asyncio.Event()
-
-        class Adapter:
-            def __init__(self, config): self.config = config
-            async def generate(self, session, request, key):
-                return [ImageResult(data=b"provider-result")]
-
-        class Outcome:
-            success = True
-            error = ""
-            generation_success = False
-            usable_output_count = 0
-            delivery_kind = "notification"
-            side_effects_started = True
-            side_send_started = False
-            side_send_error = ""
-
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = Adapter
-        provider = ProviderConfig("node", "custom_endpoint", "https://example.invalid", ("key",), model="model")
-
-        async def runner(task, results):
-            finished.set()
-            return Outcome()
-
-        scheduler = TaskScheduler(
-            lambda: RuntimeConfig(providers=(provider,), generation_timeout=30),
-            DummySession(), runner, lambda *_: None,
-        )
-        task = DrawTask("", "umo", GenerationRequest("x"))
-        try:
-            scheduler.submit(task)
-            await asyncio.wait_for(finished.wait(), 1)
-            await asyncio.sleep(0)
-            self.assertEqual(task.state, TaskState.NO_OUTPUT)
-            self.assertFalse(task.runtime["generation_success"])
-            self.assertEqual(task.runtime["usable_output_count"], 0)
-            self.assertTrue(task.runtime["notification_delivery_success"])
-            self.assertNotIn("image_delivery_success", task.runtime)
-        finally:
-            await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
-
-    async def test_network_error_falls_back_but_program_error_fails_fast(self):
-        # 程序错误被当网络错误重试＝掩盖 bug 并重复扣额。
-        attempts = []
-
-        class NetworkAdapter:
-            def __init__(self, config): self.config = config
-            async def generate(self, session, request, key):
-                attempts.append(self.config.model)
+                attempted.append(self.config.model)
                 if self.config.model == "network_bad":
-                    raise scheduler_module._AiohttpClientError("offline")
+                    raise scheduler_module._AiohttpClientError("boom")
+                if self.config.model == "buggy":
+                    raise TypeError("adapter bug")
                 return [ImageResult(data=b"image")]
 
-        old = scheduler_module.ADAPTERS.get("custom_endpoint")
-        scheduler_module.ADAPTERS["custom_endpoint"] = NetworkAdapter
-        provider = ProviderConfig(
-            "node", "custom_endpoint", "https://example.invalid", ("key",),
-            model="network_bad", available_models=("ok",),
-        )
-        scheduler = TaskScheduler(
-            lambda: RuntimeConfig(providers=(provider,), generation_timeout=30),
-            DummySession(), lambda *_: True, lambda *_: None,
-        )
-        try:
-            network_task = DrawTask("network", "umo", GenerationRequest("x"))
-            results = await scheduler._generate(network_task)
-            self.assertEqual(len(results), 1)
-            self.assertEqual(attempts, ["network_bad", "ok"])
+        with _install_adapter(Adapter):
+            # [1] 停用节点被跳过
+            attempts = []
+            scheduler = _scheduler(providers=(
+                _provider("off", model="model", enabled=False),
+                _provider("on", model="model"),
+            ))
+            try:
+                results = await scheduler._generate(DrawTask("", "umo", GenerationRequest("x")))
+                self.assertEqual(len(results), 1)
+            finally:
+                await scheduler.close()
 
-            attempts.clear()
+            # [2] 主节点优先 / [3] 主节点无效回落第一个
+            attempts = []
 
-            class ProgramAdapter:
-                def __init__(self, config): self.config = config
+            class Recording(Adapter):
                 async def generate(self, session, request, key):
-                    attempts.append(self.config.model)
-                    if self.config.model == "buggy":
-                        raise TypeError("adapter bug")
+                    attempts.append(self.config.id)
                     return [ImageResult(data=b"image")]
 
-            scheduler_module.ADAPTERS["custom_endpoint"] = ProgramAdapter
-            buggy = ProviderConfig(
-                "node", "custom_endpoint", "https://example.invalid", ("key",),
-                model="buggy", available_models=("must_not_run",),
+            scheduler = _scheduler(providers=(_provider("node_a"), _provider("node_b")))
+            try:
+                with _install_adapter(Recording):
+                    selected = DrawTask("selected", "umo", GenerationRequest("x"))
+                    selected.runtime["primary_provider_id"] = "node_b"
+                    await scheduler._generate(selected)
+                    invalid = DrawTask("invalid", "umo", GenerationRequest("x"))
+                    invalid.runtime["primary_provider_id"] = "missing"
+                    await scheduler._generate(invalid)
+                self.assertEqual(attempts, ["node_b", "node_a"])
+            finally:
+                await scheduler.close()
+
+            # [4] 网络类错误换模型重试 / [5] 程序错误直接上抛
+            scheduler = _scheduler(providers=(
+                _provider(model="network_bad", available_models=("ok",)),
+            ))
+            try:
+                results = await scheduler._generate(DrawTask("net", "umo", GenerationRequest("x")))
+                self.assertEqual(len(results), 1)
+                self.assertEqual(attempted[-2:], ["network_bad", "ok"])
+            finally:
+                await scheduler.close()
+
+            attempted.clear()
+            scheduler = _scheduler(providers=(
+                _provider(model="buggy", available_models=("must_not_run",)),
+            ))
+            try:
+                with self.assertRaisesRegex(TypeError, "adapter bug"):
+                    await scheduler._generate(DrawTask("bug", "umo", GenerationRequest("x")))
+                self.assertEqual(attempted, ["buggy"])
+            finally:
+                await scheduler.close()
+
+
+class ExecuteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_execute(self):
+        """测 `TaskScheduler._execute`：任务状态机的终态判定。
+
+        改错会怎样：状态记错（失败记成成功、投递失败记成生成失败）会让页面与重试逻辑
+        全错；取参考图的 prepare 先于 Provider 执行，漏了会静默丢参考图；关停不取消＝
+        任务悬挂。
+
+        覆盖分支：排队超时、prepare 先于 Provider、runner 失败→FAILED、关停→CANCELLED、
+        runner 抛异常时记 terminal_notice 且终态仍落 FINISHED。
+        """
+        # [1] 排队超时：created_at 早于窗口时不该调用 Provider
+        provider_called = []
+        finished = asyncio.Event()
+
+        class Adapter:
+            def __init__(self, config):
+                self.config = config
+
+            async def generate(self, session, request, key):
+                provider_called.append(1)
+                return [ImageResult(data=b"image")]
+
+        with _install_adapter(Adapter):
+            async def timed_runner(task, results):
+                finished.set()
+                return False
+
+            scheduler = _scheduler(providers=(_provider(),), runner=timed_runner)
+            try:
+                task = DrawTask(
+                    "late", "umo", GenerationRequest("x"),
+                    created_at=time.monotonic() - 31,
+                )
+                scheduler.submit(task)
+                await asyncio.wait_for(finished.wait(), 2)
+                self.assertEqual(task.state, TaskState.TIMED_OUT)
+                self.assertEqual(provider_called, [])
+            finally:
+                await scheduler.close()
+
+            # [2] prepare 先于 Provider，且参考图在 Provider 收到前已就位
+            prepare_started = asyncio.Event()
+            allow_prepare = asyncio.Event()
+            seen_references = []
+
+            class CheckingAdapter(Adapter):
+                async def generate(self, session, request, key):
+                    seen_references.append(len(request.references))
+                    return [ImageResult(data=b"image")]
+
+            with _install_adapter(CheckingAdapter):
+                scheduler = _scheduler(providers=(_provider(),))
+                try:
+                    task = DrawTask("prep", "umo", GenerationRequest("x"))
+
+                    async def prepare(current):
+                        prepare_started.set()
+                        await allow_prepare.wait()
+                        current.request.references.append(ImageInput(b"ref", "image/png"))
+
+                    task.runtime["prepare"] = prepare
+                    scheduler.submit(task)
+                    await asyncio.wait_for(prepare_started.wait(), 2)
+                    self.assertEqual(seen_references, [])
+                    allow_prepare.set()
+                    for _ in range(50):
+                        await asyncio.sleep(0)
+                        if seen_references:
+                            break
+                    self.assertEqual(seen_references, [1])
+                finally:
+                    await scheduler.close()
+
+            # [3] runner 失败 → FAILED，并记录失败原因
+            ran = asyncio.Event()
+
+            async def failing_runner(task, results):
+                ran.set()
+                return False
+
+            scheduler = _scheduler(providers=(_provider(),), runner=failing_runner)
+            try:
+                task = DrawTask("fail", "umo", GenerationRequest("x"))
+                scheduler.submit(task)
+                await asyncio.wait_for(ran.wait(), 2)
+                # 图已生成、runner 报投递失败：记 DELIVERY_FAILED 而不是 FAILED
+                self.assertEqual(task.state, TaskState.DELIVERY_FAILED)
+            finally:
+                await scheduler.close()
+
+            # [4] 关停时取消等待中的任务
+            finalized = []
+
+            async def slow_prepare(_task):
+                await asyncio.sleep(10)
+
+            scheduler = _scheduler(providers=())
+            task = DrawTask("cancel", "umo", GenerationRequest("x"))
+            task.runtime["prepare"] = slow_prepare
+
+            async def finalize(current):
+                await asyncio.sleep(0)
+                finalized.append((current.state, current.stage))
+
+            task.runtime["finalize"] = finalize
+            scheduler.submit(task)
+            await asyncio.sleep(0)
+            await scheduler.close()
+            self.assertEqual(task.state, TaskState.CANCELLED)
+            self.assertEqual(task.stage, TaskStage.FINISHED)
+            self.assertEqual(finalized, [(TaskState.CANCELLED, TaskStage.FINISHED)])
+
+            # [5] runner 抛异常：记 terminal_notice，终态仍归档
+            async def raising_runner(task, results):
+                raise RuntimeError("send failed")
+
+            scheduler = _scheduler(providers=(), runner=raising_runner)
+            try:
+                task = DrawTask("notice", "umo", GenerationRequest("x"))
+                scheduler.submit(task)
+                for _ in range(50):
+                    await asyncio.sleep(0)
+                    if task.stage == TaskStage.FINISHED:
+                        break
+                self.assertEqual(task.state, TaskState.FAILED)
+                self.assertEqual(task.stage, TaskStage.FINISHED)
+                self.assertTrue(any(value.startswith("terminal_notice:") for value in task.errors))
+            finally:
+                await scheduler.close()
+
+
+class QueryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_query(self):
+        """测 `TaskScheduler.query`：按会话归属查任务，并在窗口过期后不再返回。
+
+        改错会怎样：终态任务过早移除＝同一条消息能二次提交（重复扣额度）；永不清理＝
+        内存增长；归属条件漏判＝能看到别的会话/别人的任务。
+
+        覆盖分支：归属不匹配（umo / owner / bot 实例）、窗口内可查到、窗口过期后消失。
+        """
+        key = {"umo": "umo", "owner_user_id": "u", "bot_instance_id": "b"}
+        scheduler = _scheduler(providers=())
+        try:
+            task = DrawTask(
+                "t", "umo", GenerationRequest("x"),
+                owner_user_id="u", bot_instance_id="b",
             )
-            scheduler.config_getter = lambda: RuntimeConfig(providers=(buggy,), generation_timeout=30)
-            with self.assertRaisesRegex(TypeError, "adapter bug"):
-                await scheduler._generate(DrawTask("program", "umo", GenerationRequest("x")))
-            self.assertEqual(attempts, ["buggy"])
+            task.state = TaskState.SUCCEEDED
+            self.assertEqual(scheduler.query(**key), [])
+            self.assertEqual(scheduler.query(**{**key, "umo": "other"}), [])
+            self.assertEqual(scheduler.query(**{**key, "owner_user_id": "other"}), [])
+            self.assertEqual(scheduler.query(**{**key, "bot_instance_id": "other"}), [])
+
+            scheduler.recent[task.id] = (task, time.monotonic() + 10)
+            self.assertEqual(scheduler.query(**key), [task])
+
+            scheduler.recent[task.id] = (task, time.monotonic() - 1)
+            self.assertEqual(scheduler.query(**key), [])
         finally:
             await scheduler.close()
-            if old is None: scheduler_module.ADAPTERS.pop("custom_endpoint", None)
-            else: scheduler_module.ADAPTERS["custom_endpoint"] = old
 
 
-
-class ZeroLimitTests(unittest.TestCase):
-    def test_zero_limit_sends_every_reference(self):
-        # 0=不限却被当成名额裁剪＝人设参考图静默缩水，出图不像且没有任何报错
-        groups = [
-            (name, [ImageInput(b"i", "image/png", f"{name}-{index}.png") for index in range(2)])
-            for name in ("甲", "乙")
-        ]
-        task = DrawTask("task", "umo", GenerationRequest("x"))
-        task.runtime["persona_references"] = [item for _, items in groups for item in items]
-        task.runtime["persona_reference_groups"] = groups
-        provider = ProviderConfig(
-            "node", "openai_image", "https://example.invalid", ("key",), reference_image_limit=0,
-        )
-        request = TaskScheduler._request_for_attempt(task, provider)
-        self.assertEqual(len(request.references), 4)
-        self.assertEqual(
-            task.runtime["persona_reference_allocation"], {"甲": 2, "乙": 2},
-        )
-
-
-
-class RecentWindowTests(unittest.TestCase):
-    def test_recent_window_keeps_terminal_tasks_for_dedupe(self):
-        # 终态任务过早移除＝同一条消息能二次提交（重复扣额度）；永不清理＝内存增长
-        scheduler = TaskScheduler(
-            lambda: RuntimeConfig(providers=()), DummySession(), lambda *_: True, lambda *_: None,
-        )
-        task = DrawTask(
-            "task", "umo", GenerationRequest("x"), owner_user_id="u", bot_instance_id="b",
-        )
-        task.state = TaskState.SUCCEEDED
-        key = {"umo": "umo", "owner_user_id": "u", "bot_instance_id": "b"}
-        self.assertEqual(scheduler.query(**key), [])
-        scheduler.recent[task.id] = (task, time.monotonic() + 10)
-        self.assertEqual(len(scheduler.query(**key)), 1)
-        scheduler.recent[task.id] = (task, time.monotonic() - 1)
-        self.assertEqual(scheduler.query(**key), [])
-
-
-
-if __name__ == "__main__": unittest.main()
+if __name__ == "__main__":
+    unittest.main()

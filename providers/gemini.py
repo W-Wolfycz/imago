@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+
 import base64
 import binascii
 import math
@@ -40,7 +48,8 @@ def _file_uri_with_key(uri: str, api_key: str, api_host: str = "") -> str:
         return uri
     try:
         same_host = bool(api_host) and urlsplit(uri).netloc.lower() == api_host.lower()
-    except ValueError:
+    except ValueError as exc:
+        logger.debug("[Imago] fileUri 无法解析，不拼接 key type=%s", type(exc).__name__)
         same_host = False
     if not same_host:
         return uri
@@ -90,7 +99,9 @@ class GeminiAdapter(ProviderAdapter):
                 if isinstance(inline, dict) and inline.get("data"):
                     try:
                         data = base64.b64decode(inline["data"], validate=True)
-                    except (ValueError, binascii.Error, TypeError):
+                    except (ValueError, binascii.Error, TypeError) as exc:
+                        # 丢一张图是静默的，必须留痕
+                        logger.debug("[Imago] 内联图片解码失败，跳过该张 type=%s", type(exc).__name__)
                         continue
                     results.append(ImageResult(data=data, mime_type=inline.get("mimeType", inline.get("mime_type", "image/png"))))
                 else:

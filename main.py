@@ -39,6 +39,7 @@ from .core.errors import (
 )
 from .core.models import DrawTask, GenerationRequest, ImageInput, ImageResult, TaskStage, TaskState
 from .core.network import fetch_reference, materialize_result
+from .core.persona_resolve import resolve_persona
 from .core.persona_lookup import companion_capacity, match_personas, suggest_personas
 from .core.images import REFERENCE_MIME, is_animated, shrink
 from .core.references import ReferencePlanner, quoted_reply_missing_images
@@ -79,7 +80,7 @@ PENDING_PHOTO = "📸 正在为当前人设「{persona}」拍摄，请稍后…�
 FOREGROUND_REFERENCE_TIMEOUT = 30.0
 
 
-@register("imago", "Wolfycz", "异步图片生成与 Persona 素材管理", "1.4.1")
+@register("imago", "Wolfycz", "异步图片生成与 Persona 素材管理", "1.4.2")
 class Imago(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
@@ -208,8 +209,9 @@ class Imago(Star):
     def _remove_unavailable_generation_tools(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         try:
             decision = self._quota_access(event)
-        except QuotaError:
-            pass
+        except QuotaError as exc:
+            # 配额不可查询时保留全部生成工具：宁可让用户点一下被拒，也不要先隐藏功能
+            logger.debug("[Imago] 配额查询失败，本轮不裁剪生成工具 reason=%s", exc)
         else:
             if decision is None or decision.allowed:
                 return
@@ -245,8 +247,10 @@ class Imago(Star):
         if load_config(self.raw_config).log_with_bot_id and event is not None:
             try:
                 return f"[Imago][platform:{event.get_platform_id()}]"
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "[Imago] 取 platform_id 失败，前缀退回模块名 type=%s", type(exc).__name__,
+                )
         return "[Imago]"
 
     def _provider_error(self, provider, exc, task):
@@ -257,8 +261,20 @@ class Imago(Star):
 
     @staticmethod
     def _safe_creation_error(exc: Exception) -> str:
-        """只向用户和主 LLM 返回任务创建阶段的可公开原因（逻辑在 core/errors.py）。"""
-        return safe_creation_error_message(exc)
+        """只向用户和主 LLM 返回任务创建阶段的可公开原因（逻辑在 core/errors.py）。
+
+        用户看到的是通用文案，但真因必须进日志：否则「任务参数无效」会把所有失败
+        都抹成同一种，线上既不知道是哪一步失败，也无法判断该修哪里。
+        """
+        message = safe_creation_error_message(exc)
+        detail = redact(str(exc)).strip()
+        if detail and message != detail:
+            logger.warning(
+                "[Imago] 任务创建失败并已转通用文案 type=%s reason=%s",
+                type(exc).__name__,
+                detail[:300],
+            )
+        return message
 
     def _tasks_for_event(self, event):
         if not self.scheduler:
@@ -559,8 +575,7 @@ class Imago(Star):
         含 webchat 分支），避免各写一遍时漏掉分支导致人设错位。
         """
         manager = getattr(self.context, "persona_manager", None)
-        resolver = getattr(manager, "resolve_selected_persona", None)
-        if not callable(resolver):
+        if not callable(getattr(manager, "resolve_selected_persona", None)):
             return "", ""
         conversation_persona_id = None
         try:
@@ -573,10 +588,11 @@ class Imago(Star):
             logger.debug(
                 "[Imago] 读取会话当前对话的人设失败，按未设置处理 type=%s", type(exc).__name__,
             )
-        persona_id, persona, _, _ = await resolver(
+        persona_id, persona = await resolve_persona(
+            manager,
             umo=umo,
-            conversation_persona_id=conversation_persona_id,
             platform_name=platform_name,
+            conversation_persona_id=conversation_persona_id,
         )
         return str(persona_id or ""), self._persona_prompt_of(persona)
 
@@ -826,7 +842,9 @@ class Imago(Star):
             if strict and extract_quoted_message_text is not None:
                 try:
                     quoted_text = str(await extract_quoted_message_text(event, component) or "")
-                except Exception:
+                except Exception as exc:
+                    # 取不到正文时按「无可检查内容」处理，会走 strict 失败分支
+                    logger.debug("[Imago] 读取引用消息正文失败 type=%s", type(exc).__name__)
                     quoted_text = ""
             if quoted_reply_missing_images(
                 strict=strict, image_sources=sources, quoted_text=quoted_text
@@ -965,7 +983,12 @@ class Imago(Star):
                 name = record.get("file") if isinstance(record, dict) else None
                 if name:
                     image_paths.append(str(directory / name))
-        except Exception:
+        except Exception as exc:
+            # 参考图路径构造失败 → 本轮识图跳过，出图仍继续（用户可见的外观可能退化）
+            logger.warning(
+                "[Imago] 构造识图输入失败，本轮跳过参考图描述 type=%s reason=%s",
+                type(exc).__name__, redact(str(exc)),
+            )
             image_paths = []
         if not image_paths:
             return ""
@@ -1217,7 +1240,8 @@ class Imago(Star):
         if callable(getter):
             try:
                 platform_name = getter() or ""
-            except Exception:
+            except Exception as exc:
+                logger.debug("[Imago] 取平台名失败 type=%s", type(exc).__name__)
                 platform_name = ""
         try:
             resolved_id, prompt = await self._session_persona(task.umo, platform_name)
@@ -1301,7 +1325,11 @@ class Imago(Star):
     async def _caption_provider_id(self, task: DrawTask) -> str:
         try:
             return await self.context.get_current_chat_provider_id(task.umo) or ""
-        except Exception:
+        except Exception as exc:
+            logger.debug(
+                "[Imago] 取会话 chat provider 失败 task=%s type=%s",
+                task.id[:8], type(exc).__name__,
+            )
             return ""
 
     async def _pregen_caption(self, task: DrawTask) -> str:
@@ -1607,8 +1635,13 @@ class Imago(Star):
             pregen_task.cancel()
             try:
                 await pregen_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            except asyncio.CancelledError:
+                logger.debug("[Imago] 预生成配文任务已取消 task=%s", task.id[:8])
+            except Exception as exc:  # 预生成失败不影响主流程，但必须留痕
+                logger.debug(
+                    "[Imago] 预生成配文任务失败 task=%s type=%s",
+                    task.id[:8], type(exc).__name__,
+                )
 
         # 终态汇总日志：成功/取消走 info，无输出走 warning，失败/超时/投递失败走 error。
         elapsed = max(0, int(time.monotonic() - task.created_at))

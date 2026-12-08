@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+
 import base64
 import json
 from abc import ABC, abstractmethod
@@ -71,7 +79,9 @@ class ProviderAdapter(ABC):
             elif isinstance(encoded, str) and encoded:
                 try:
                     results.append(ImageResult(data=base64.b64decode(encoded, validate=True)))
-                except ValueError:
+                except ValueError as exc:
+                    # 单张图解码失败就跳过：丢图是静默的，必须留痕
+                    logger.debug("[Imago] 图片 base64 解码失败，跳过该张 type=%s", type(exc).__name__)
                     continue
         if not results:
             raise NoOutputError("响应中没有可识别的图片")
@@ -118,13 +128,15 @@ class ProviderAdapter(ABC):
             try:
                 payload = await response.json(content_type=None)
                 detail = ProviderAdapter._error_detail(payload)
-            except Exception:
+            except Exception as exc:
+                logger.debug("[Imago] 错误响应不是 JSON type=%s", type(exc).__name__)
                 payload = None
             if not detail:
                 # 非 JSON 或未知结构：截断原始文本兜底，保证日志仍可诊断。
                 try:
                     raw = await response.text()
-                except Exception:
+                except Exception as exc:
+                    logger.debug("[Imago] 读取错误响应正文失败 type=%s", type(exc).__name__)
                     raw = ""
                 if raw and str(raw).strip():
                     detail = "body=" + redact_debug(str(raw).strip())[:160]

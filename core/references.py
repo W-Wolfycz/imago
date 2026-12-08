@@ -20,6 +20,14 @@
 
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+
 import hashlib
 import re
 from pathlib import Path
@@ -111,14 +119,16 @@ class ReferencePlanner:
                 path = Path(source).expanduser().resolve()
                 if path.is_file() and not path.is_symlink():
                     return path
-            except OSError:
+            except OSError as exc:
+                logger.debug("[Imago] 解析本地图片来源路径失败 type=%s", type(exc).__name__)
                 continue
         return None
 
     def _read_path(self, path: Path) -> ImageInput | None:
         try:
             path = Path(path).expanduser().resolve()
-        except OSError:
+        except OSError as exc:
+            logger.debug("[Imago] 解析参考图路径失败 type=%s", type(exc).__name__)
             return None
         if not path.is_file() or path.is_symlink():
             return None
@@ -143,13 +153,16 @@ class ReferencePlanner:
             return None
         try:
             value = await converter()
-        except Exception:
+        except Exception as exc:
+            # 组件自己的转换器失败：交给上层按「远程来源」处理，别在这里吞成空
+            logger.debug("[Imago] 组件 convert_to_file_path 失败 type=%s", type(exc).__name__)
             return None
         if not value:
             return None
         try:
             return Path(str(value)).expanduser().resolve()
-        except OSError:
+        except OSError as exc:
+            logger.debug("[Imago] 解析组件给出的路径失败 type=%s", type(exc).__name__)
             return None
 
     async def plan(self, components) -> tuple[list[ImageInput], list[dict]]:

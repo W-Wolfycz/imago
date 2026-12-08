@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+
 from dataclasses import dataclass
 import json
 import os
@@ -74,6 +82,8 @@ class QuotaStore:
         try:
             return max(0, int(value))
         except (TypeError, ValueError):
+            # 脏数据按 0 处理会让余额悄悄变少，DEBUG 留痕便于核对
+            logger.debug("[Imago] 额度字段不是整数，按 0 处理 value_type=%s", type(value).__name__)
             return 0
 
     def _load(self) -> dict:
@@ -265,6 +275,7 @@ class QuotaStore:
                 try:
                     user_id = self.normalize_user_id(user_id)
                 except ValueError:
+                    logger.debug("[Imago] 额度表里的用户 ID 非法，跳过该行")
                     continue
                 record = self._record(users, user_id)
                 changed = self._refresh(record, policy, today) or changed

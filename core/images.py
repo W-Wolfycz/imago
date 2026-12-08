@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+try:
+    from astrbot.api import logger
+except ImportError:  # 纯逻辑测试环境
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+
 import io
 
 # 参考图上限：长边 1536、超过 600KB 才重编码。人设原图常见 5000×5000、单张 10MB+，
@@ -39,12 +47,7 @@ def shrink(data: bytes, mime_type: str) -> tuple[bytes, str]:
         return buffer.getvalue(), "image/jpeg"
     except Exception as exc:
         # 坏图/异常编码会静默按原图发送，只在上游报错时暴露；至少留一条可查的日志。
-        try:
-            from astrbot.api import logger
-        except ImportError:
-            logger = None
-        if logger is not None:
-            logger.debug("[Imago] 参考图解码失败，按原图发送 type=%s", type(exc).__name__)
+        logger.debug("[Imago] 参考图解码失败，按原图发送 type=%s", type(exc).__name__)
         return data, mime_type
 
 
@@ -53,6 +56,7 @@ def is_animated(source) -> bool:
     try:
         from PIL import Image
     except ImportError:
+        logger.debug("[Imago] Pillow 不可用，跳过图片能力探测")
         return False
     try:
         image = Image.open(io.BytesIO(source)) if isinstance(source, (bytes, bytearray)) else Image.open(source)
