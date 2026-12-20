@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-try:
-    from astrbot.api import logger
-except ImportError:  # 纯逻辑测试环境
-    import logging
-
-    logger = logging.getLogger(__name__)
+from ..log_throttle import log
 
 
 from dataclasses import dataclass
@@ -22,6 +17,7 @@ from ..core.models import QuotaConfig, TaskState
 
 
 USER_ID = re.compile(r"^[A-Za-z0-9_.:@-]{1,128}$")
+INACTIVE_DAYS = 3
 
 
 def terminal_refund_amount(state: TaskState, charged: int) -> int:
@@ -83,7 +79,7 @@ class QuotaStore:
             return max(0, int(value))
         except (TypeError, ValueError):
             # 脏数据按 0 处理会让余额悄悄变少，DEBUG 留痕便于核对
-            logger.debug("[Imago] 额度字段不是整数，按 0 处理 value_type=%s", type(value).__name__)
+            log("debug", "[Imago] 额度字段不是整数，按 0 处理 value_type=%s", type(value).__name__)
             return 0
 
     def _load(self) -> dict:
@@ -95,12 +91,7 @@ class QuotaStore:
             # 损坏时按空表继续会让所有余额静默清零；只提示一次，避免每次读写都刷屏。
             if not getattr(self, "_corrupt_warned", False):
                 self._corrupt_warned = True
-                try:
-                    from astrbot.api import logger
-                except ImportError:
-                    logger = None
-                if logger is not None:
-                    logger.warning("[Imago] 额度文件不可读，按空表继续 type=%s", type(exc).__name__)
+                log("warning", "[Imago] 额度文件不可读，按空表继续 type=%s", type(exc).__name__)
             value = {}
         users = value.get("users", {}) if isinstance(value, dict) else {}
         return {
@@ -114,22 +105,25 @@ class QuotaStore:
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), "utf-8")
         os.replace(temporary, self.path)
 
-    def _record(self, users: dict, user_id: str) -> dict:
-        raw = users.get(user_id)
+    def _normalize_record(self, raw) -> dict:
         record = raw if isinstance(raw, dict) else {}
-        record = {
+        return {
             "quota": self._quota(record.get("quota", 0)),
             "last_refresh_date": str(record.get("last_refresh_date", "")),
             "last_checkin_date": str(record.get("last_checkin_date", "")),
             "updated_at": self._quota(record.get("updated_at", 0)),
         }
+
+    def _record(self, users: dict, user_id: str) -> dict:
+        record = self._normalize_record(users.get(user_id))
         users[user_id] = record
         return record
 
     def _refresh(self, record: dict, policy: QuotaConfig, today: str) -> bool:
         if not policy.daily_refresh_enabled or record["last_refresh_date"] == today:
             return False
-        # 每日刷新是“重置到目标值”：低于目标时补足，高于目标时削减。
+        # 每日刷新是「重置到目标值」：低于目标时补足，高于目标时削减。
+        # updated_at 同时作为该 ID 最近一次刷新/数据变动时间，清理不活跃账号以此为准。
         record["quota"] = policy.daily_quota_target
         record["last_refresh_date"] = today
         record["updated_at"] = int(time.time())
@@ -264,21 +258,25 @@ class QuotaStore:
             return CheckinResult(True, self._snapshot(user_id, record, policy), reward=reward)
 
     def list_rows(self, policy: QuotaConfig) -> list[dict]:
+        """
+        列出额度页要展示的行：已保存的额度记录 + 配置里的黑名单/白名单 ID。
+
+        只读：不刷新额度、不写回文件、不把配置 ID 落成额度记录——打开管理页不能算活跃，
+        配置来源只决定显示的用户类型。
+        """
         with self._lock:
             value = self._load()
             users = value["users"]
             ids = set(users) | set(policy.blacklist_ids) | set(policy.unlimited_whitelist_ids)
-            changed = False
-            today = self.today_provider()
             rows = []
             for user_id in sorted(ids):
                 try:
                     user_id = self.normalize_user_id(user_id)
                 except ValueError:
-                    logger.debug("[Imago] 额度表里的用户 ID 非法，跳过该行")
+                    log("debug", "[Imago] 额度表里的用户 ID 非法，跳过该行")
                     continue
-                record = self._record(users, user_id)
-                changed = self._refresh(record, policy, today) or changed
+                tracked = user_id in users
+                record = self._normalize_record(users.get(user_id)) if tracked else {}
                 snapshot = self._snapshot(user_id, record, policy)
                 rows.append({
                     "user_id": snapshot.user_id,
@@ -287,15 +285,12 @@ class QuotaStore:
                     "unlimited": snapshot.unlimited,
                     "last_refresh_date": snapshot.last_refresh_date,
                     "last_checkin_date": snapshot.last_checkin_date,
+                    "tracked": tracked,
                 })
-            if changed:
-                self._save(value)
             return rows
 
-    def set_many(
-        self, items: Iterable[dict], policy: QuotaConfig, *, prune: bool = False,
-    ) -> list[dict]:
-        """整表保存；``prune=True`` 时把提交里没有的 ID 视为被删除。"""
+    def set_many(self, items: Iterable[dict], policy: QuotaConfig) -> list[dict]:
+        """整表保存额度：只新增/更新提交的账号，不删除未提交账号。"""
         normalized = []
         seen = set()
         for item in items:
@@ -312,11 +307,6 @@ class QuotaStore:
         with self._lock:
             value = self._load()
             today = self.today_provider()
-            if prune:
-                keep = {user_id for user_id, _ in normalized}
-                value["users"] = {
-                    key: record for key, record in value["users"].items() if key in keep
-                }
             for user_id, quota in normalized:
                 record = self._record(value["users"], user_id)
                 record["quota"] = quota
@@ -324,3 +314,29 @@ class QuotaStore:
                 record["updated_at"] = int(time.time())
             self._save(value)
         return self.list_rows(policy)
+
+    def prune_inactive(self, *, days: int = INACTIVE_DAYS, now: float | None = None) -> int:
+        """删除超过 ``days`` 天没有任何额度数据的账号记录；返回删除数量。"""
+        now_ts = time.time() if now is None else float(now)
+        cutoff = now_ts - days * 86400
+        cutoff_date = time.strftime("%Y-%m-%d", time.localtime(cutoff))
+        with self._lock:
+            value = self._load()
+            users = value["users"]
+            stale = []
+            for user_id, raw in users.items():
+                record = self._normalize_record(raw)
+                stamp = record["updated_at"]
+                if stamp <= 0:
+                    date_text = record["last_refresh_date"]
+                    is_stale = not date_text or date_text < cutoff_date
+                else:
+                    is_stale = stamp < cutoff
+                if is_stale:
+                    stale.append(user_id)
+            for user_id in stale:
+                del users[user_id]
+            if stale:
+                self._save(value)
+                log("info", "[Imago] 已清理 %d 个不活跃额度账号", len(stale))
+            return len(stale)

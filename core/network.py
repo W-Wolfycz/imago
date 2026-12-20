@@ -42,7 +42,8 @@ def detect_image_mime(data: bytes) -> str | None:
 
 
 def _max_base64_len(max_bytes: int) -> int:
-    """编码 max_bytes 字节所需的 base64 字符串长度上限（4 * ceil(n / 3)）。
+    """
+    编码 max_bytes 字节所需的 base64 字符串长度上限（4 * ceil(n / 3)）。
 
     用于解码前先估算：payload 长度超过该值必然解码出大于 max_bytes 的内容，
     提前拒绝可避免对超大 base64 载荷做完整解码。解码后仍保留实际长度校验。
@@ -77,13 +78,14 @@ def _decode_base64_url(source: str, *, max_bytes: int) -> ImageInput:
 
 
 async def _resolve_checked_url(url: str, *, block_private: bool) -> tuple[str, dict | None]:
-    """解析、校验并把 http 域名固定为解析出的 IP（防 DNS rebinding）。
+    """
+    解析、校验并把 http 域名固定为解析出的 IP（防 DNS rebinding）。
 
     返回 ``(连接用 URL, 附加请求头)``：
     - URL 形式校验（HTTP(S)、无内嵌凭据）与域名解析合并完成；
     - ``block_private=True`` 时解析出的任何非公网地址直接拒绝；
-    - http 域名被重写为解析出的 IP 直连并携带原 Host 头，使校验与连接使用同一
-      次解析结果，消除 TOCTOU；https 保持原 URL（TLS 证书按 hostname 校验兜底，
+    - http 域名被重写为解析出的 IP 直连并携带原 Host 头，使校验与连接使用同一次解析结果，
+      消除 TOCTOU；https 保持原 URL（TLS 证书按 hostname 校验兜底，
       rebinding 需要攻击者持有合法证书，不具备现实性）。
     """
     parsed = urlparse(url)
@@ -119,16 +121,17 @@ async def _resolve_checked_url(url: str, *, block_private: bool) -> tuple[str, d
 
 
 async def _fetch_http_reference(session, url: str, *, max_bytes: int, block_private: bool, verify_magic: bool) -> ImageInput:
-    """HTTP(S) 参考图下载：allow_redirects=False + 手动有限跳转，逐跳做 SSRF 校验。
+    """
+    HTTP(S) 参考图下载：allow_redirects=False + 手动有限跳转，逐跳做 SSRF 校验。
 
-    - 初始 URL 与每一跳 Location 都经过 ``_resolve_checked_url``（形式校验 +
-      解析 + ``block_private`` 私网/本地地址拦截，http 域名固定 IP 直连）；
-      校验失败统一抛 ``ReferenceImageError``（初始 URL 保留原始原因文案，跳转
-      目标用固定文案），不合法或超过跳数上限亦然。
+    - 初始 URL 与每一跳 Location 都经过 ``_resolve_checked_url``（形式校验 + 解析 +
+      ``block_private`` 私网/本地地址拦截，http 域名固定 IP 直连）；
+      校验失败统一抛 ``ReferenceImageError``（初始 URL 保留原始原因文案，跳转目标用固定文案），
+      不合法或超过跳数上限亦然。
     - 相对 Location 按当前 URL 解析后再校验，避免把内网地址藏在相对跳转里。
     - 本函数不附加任何凭据；URL 内嵌凭据被拒绝，跨主机跳转也不会携带本函数附加的头。
-    - 空 body 一律拒绝；``verify_magic`` 为 True 时按文件魔数校验内容并以魔数为准
-      （参考图路径），为 False 时信任 Content-Type 声明（生成结果下载保持宽松）。
+    - 空 body 一律拒绝；``verify_magic`` 为 True 时按文件魔数校验内容并以魔数为准（参考图路径），
+      为 False 时信任 Content-Type 声明（生成结果下载保持宽松）。
     """
     current = url
     redirects = 0
@@ -170,11 +173,12 @@ async def _fetch_http_reference(session, url: str, *, max_bytes: int, block_priv
 
 
 async def fetch_reference(session, source: str, *, max_bytes: int, block_private: bool, verify_magic: bool = True) -> ImageInput:
-    """按来源分类读取参考图（本地路径 / HTTP(S) / data: / base64://）。
+    """
+    按来源分类读取参考图（本地路径 / HTTP(S) / data: / base64://）。
 
-    verify_magic=True（默认，参考图路径）时对 data:/HTTP(S) 内容做文件魔数识别，
-    无法识别严格失败、头部声明与魔数不一致时以魔数为准；verify_magic=False 时
-    信任声明/头部 MIME（生成结果下载路径保持宽松）。base64:// 无声明 MIME，
+    verify_magic=True（默认，参考图路径）时对 data:/HTTP(S) 内容做文件魔数识别，无法识别严格失败、
+    头部声明与魔数不一致时以魔数为准；
+    verify_magic=False 时信任声明/头部 MIME（生成结果下载路径保持宽松）。base64:// 无声明 MIME，
     始终按魔数识别。本地路径按扩展名映射，不受 verify_magic 影响。
     """
     match = DATA_URL.match(source)

@@ -34,15 +34,17 @@ def _data_url(image: ImageInput) -> str:
 
 
 class XaiImageAdapter(OpenAIImageAdapter):
-    """xAI Grok Imagine 生图/改图（``/v1/images/generations`` 与 ``/v1/images/edits``）。
+    """
+    xAI Grok Imagine 生图/改图（``/v1/images/generations`` 与 ``/v1/images/edits``）。
 
     按官方口径实现，只保证端点与字段名；``model``、``resolution``、``quality``、``nsfw``、
     ``response_format`` 等一律由节点配置与「自定义参数」透传，插件不写死任何一家的私有参数。
 
     与 ``openai_image`` 的协议差异：
-    - **改图只走 JSON**（官方只收 ``application/json``，明确不支持 OpenAI SDK 的 multipart
-      ``images.edit()``）：单图放 ``image: {url}``，多图放 ``images: [{url}, …]``（两者互斥），
-      url 用 base64 data URL；多图时提示词里可用 ``<IMAGE_0>``、``<IMAGE_1>`` 按顺序指代。
+    - **改图只走 JSON**（官方只收 ``application/json``，
+      明确不支持 OpenAI SDK 的 multipart ``images.edit()``）：单图放 ``image: {url}``，
+      多图放 ``images: [{url}, …]``（两者互斥），url 用 base64 data URL；
+      多图时提示词里可用 ``<IMAGE_0>``、``<IMAGE_1>`` 按顺序指代。
     - **官方没有 ``size`` 字段**，尺寸只由 ``aspect_ratio``（`1:1`/`3:4`/… /`auto`）决定。
       节点或工具里填的 ``size`` 会被折算成比例（像素尺寸约分，如 ``1024x1024`` → ``1:1``），
       不再作为 ``size`` 发给上游。

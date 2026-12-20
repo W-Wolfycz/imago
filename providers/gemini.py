@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-try:
-    from astrbot.api import logger
-except ImportError:  # 纯逻辑测试环境
-    import logging
-
-    logger = logging.getLogger(__name__)
+from ..log_throttle import log
 
 
 import base64
@@ -38,10 +33,11 @@ def _aspect_ratio(size: str) -> str:
 
 
 def _file_uri_with_key(uri: str, api_key: str, api_host: str = "") -> str:
-    """Files API 下载 URI 需要携带 API key；只在**同一服务商**的地址上追加。
+    """
+    Files API 下载 URI 需要携带 API key；只在**同一服务商**的地址上追加。
 
-    中转常把结果图放到自己的对象存储（另一个域名）。把 key 拼到第三方 URL 上等于把
-    密钥交给对方日志，所以只对与 base_url 同域的 URI 补 key，其余原样返回。
+    中转常把结果图放到自己的对象存储（另一个域名）。把 key 拼到第三方 URL 上等于把密钥交给对方日志，
+    所以只对与 base_url 同域的 URI 补 key，其余原样返回。
     """
     uri = str(uri or "")
     if not uri or not api_key or "key=" in uri:
@@ -49,7 +45,7 @@ def _file_uri_with_key(uri: str, api_key: str, api_host: str = "") -> str:
     try:
         same_host = bool(api_host) and urlsplit(uri).netloc.lower() == api_host.lower()
     except ValueError as exc:
-        logger.debug("[Imago] fileUri 无法解析，不拼接 key type=%s", type(exc).__name__)
+        log("debug", "[Imago] fileUri 无法解析，不拼接 key type=%s", type(exc).__name__)
         same_host = False
     if not same_host:
         return uri
@@ -101,7 +97,7 @@ class GeminiAdapter(ProviderAdapter):
                         data = base64.b64decode(inline["data"], validate=True)
                     except (ValueError, binascii.Error, TypeError) as exc:
                         # 丢一张图是静默的，必须留痕
-                        logger.debug("[Imago] 内联图片解码失败，跳过该张 type=%s", type(exc).__name__)
+                        log("debug", "[Imago] 内联图片解码失败，跳过该张 type=%s", type(exc).__name__)
                         continue
                     results.append(ImageResult(data=data, mime_type=inline.get("mimeType", inline.get("mime_type", "image/png"))))
                 else:

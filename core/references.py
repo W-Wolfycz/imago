@@ -1,31 +1,24 @@
-"""事件处理阶段的参考图接管规划（纯逻辑，不依赖 AstrBot 运行时）。
+"""
+事件处理阶段的参考图接管规划（纯逻辑，不依赖 AstrBot 运行时）。
 
-明确附带在消息中的 Image 组件属于事件级临时文件，必须在事件处理阶段完成
-本地化并读入内存，不能推迟到后台任务（事件结束后）才读取。本模块把这段
-“接管 + 去重 + 延迟清单”逻辑抽成纯 Python，便于在不完整 mock AstrBot 的
-环境下做单元测试。
+明确附带在消息中的 Image 组件属于事件级临时文件，必须在事件处理阶段完成本地化并读入内存，
+不能推迟到后台任务（事件结束后）才读取。本模块把这段「接管 + 去重 + 延迟清单」逻辑抽成纯 Python，
+便于在不完整 mock AstrBot 的环境下做单元测试。
 
 对本地不可读的明确 Image 组件按来源分类处理：
-- HTTP(S)：不调用 converter，进入 strict deferred，由后台
-  ``fetch_reference`` 执行逐跳 SSRF 校验与大小限制，避免绕过 imago 自身的
-  远程下载策略；
-- ``data:``/``base64://``：事件阶段立即用 ``fetch_reference(None, ...)``
-  解码接管（不需要 session），保留魔数识别与大小校验；
+- HTTP(S)：不调用 converter，进入 strict deferred，
+  由后台 ``fetch_reference`` 执行逐跳 SSRF 校验与大小限制，避免绕过 imago 自身的远程下载策略；
+- ``data:``/``base64://``：
+  事件阶段立即用 ``fetch_reference(None, ...)`` 解码接管（不需要 session），保留魔数识别与大小校验；
 - 本地路径 / ``file:`` URI：直接读入内存；
-- 裸文件名 / 无可用 source / 无法归类形态：事件阶段用
-  ``convert_to_file_path()`` 接管。
+- 裸文件名 / 无可用 source / 无法归类形态：事件阶段用 ``convert_to_file_path()`` 接管。
 
 仍无法解析时抛异常（严格失败），不静默丢图。
 """
 
 from __future__ import annotations
 
-try:
-    from astrbot.api import logger
-except ImportError:  # 纯逻辑测试环境
-    import logging
-
-    logger = logging.getLogger(__name__)
+from ..log_throttle import log
 
 
 import hashlib
@@ -52,11 +45,12 @@ _SUFFIX_MIME = {
 def quoted_reply_missing_images(
     *, strict: bool, image_sources, quoted_text: str = ""
 ) -> bool:
-    """严格引用回复是否应判定为“引用消息图片无法获取”。
+    """
+    严格引用回复是否应判定为「引用消息图片无法获取」。
 
-    严格模式只在**完全取不到引用内容**时才算失败：取到正文（且正文不是图片
-    占位符）说明引用消息确实存在、只是不含图，此时按纯文生图继续，不应把整轮
-    绘图请求打断（用户回复一条文字消息后要求画图是常见用法）。
+    严格模式只在**完全取不到引用内容**时才算失败：取到正文（且正文不是图片占位符）
+    说明引用消息确实存在、只是不含图，此时按纯文生图继续，
+    不应把整轮绘图请求打断（用户回复一条文字消息后要求画图是常见用法）。
     """
     if not strict or image_sources:
         return False
@@ -67,18 +61,19 @@ def quoted_reply_missing_images(
 
 
 class ReferencePlanner:
-    """在事件处理阶段同步接管明确 Image 组件，生成本地参考图与延迟解析清单。
+    """
+    在事件处理阶段同步接管明确 Image 组件，生成本地参考图与延迟解析清单。
 
     plan() 返回 (local_references, deferred)：
     - local_references: 已读入内存的 ImageInput 列表（按内容哈希去重）；
     - deferred: 需要解析的延迟项（引用消息通常由调用方在事件阶段前台解析）：
-        {"kind": "reply", "component": ..., "strict": bool}  引用消息远端回退
-        {"kind": "source", "source": url, "strict": True}    明确 Image 组件的远程 HTTP(S) 参考图
-        {"kind": "source", "source": url, "strict": False}   消息正文里的公网 URL
+      ``{"kind": "reply", "component": ..., "strict": bool}`` 引用消息远端回退；
+      ``{"kind": "source", "source": url, "strict": True}`` 明确 Image 组件的远程 HTTP(S) 参考图；
+      ``{"kind": "source", "source": url, "strict": False}`` 消息正文里的公网 URL。
 
-    reply 项的 strict 判定：引用正文出现图片标记，或“只有引用 id、没有可检查
-    正文”的纯引用时为 True（无法排除含图，必须严格失败，避免静默丢图）；只有
-    存在明确不含图的引用正文时才为 False（宽松，解析不到也不阻断）。
+    reply 项的 strict 判定：引用正文出现图片标记，或「只有引用 id、没有可检查正文」
+    的纯引用时为 True（无法排除含图，必须严格失败，避免静默丢图）；
+    只有存在明确不含图的引用正文时才为 False（宽松，解析不到也不阻断）。
 
     明确的 Image 组件本地不可读时按来源分类：
     - HTTP(S) 进入 strict deferred（后台执行 SSRF 与大小校验，不用 converter）；
@@ -120,7 +115,7 @@ class ReferencePlanner:
                 if path.is_file() and not path.is_symlink():
                     return path
             except OSError as exc:
-                logger.debug("[Imago] 解析本地图片来源路径失败 type=%s", type(exc).__name__)
+                log("debug", "[Imago] 解析本地图片来源路径失败 type=%s", type(exc).__name__)
                 continue
         return None
 
@@ -128,7 +123,7 @@ class ReferencePlanner:
         try:
             path = Path(path).expanduser().resolve()
         except OSError as exc:
-            logger.debug("[Imago] 解析参考图路径失败 type=%s", type(exc).__name__)
+            log("debug", "[Imago] 解析参考图路径失败 type=%s", type(exc).__name__)
             return None
         if not path.is_file() or path.is_symlink():
             return None
@@ -155,14 +150,14 @@ class ReferencePlanner:
             value = await converter()
         except Exception as exc:
             # 组件自己的转换器失败：交给上层按「远程来源」处理，别在这里吞成空
-            logger.debug("[Imago] 组件 convert_to_file_path 失败 type=%s", type(exc).__name__)
+            log("debug", "[Imago] 组件 convert_to_file_path 失败 type=%s", type(exc).__name__)
             return None
         if not value:
             return None
         try:
             return Path(str(value)).expanduser().resolve()
         except OSError as exc:
-            logger.debug("[Imago] 解析组件给出的路径失败 type=%s", type(exc).__name__)
+            log("debug", "[Imago] 解析组件给出的路径失败 type=%s", type(exc).__name__)
             return None
 
     async def plan(self, components) -> tuple[list[ImageInput], list[dict]]:
@@ -186,13 +181,13 @@ class ReferencePlanner:
             return False
 
         def reply_indicates_image(component) -> bool:
-            """判定 Reply 是否应按 strict 等待引用消息图片。
+            """
+            判定 Reply 是否应按 strict 等待引用消息图片。
 
             返回 True 的情形：
             - 引用正文（message_str / chain 文本）出现 [图片]/[Image]/[image] 标记；
-            - 只有引用 id、且没有任何可检查正文（无 chain 或 chain/message_str
-              均为空）的“纯引用”——无法排除含图，必须按 strict 处理，避免后台
-              静默丢图。
+            - 只有引用 id、且没有任何可检查正文（无 chain 或 chain/message_str 均为空）
+              的「纯引用」——无法排除含图，必须按 strict 处理，避免后台静默丢图。
             返回 False 仅在存在可检查的引用正文且其中没有图片标记时（明确不含图）。
             """
             has_reply_id = any(

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from ..log_throttle import logn
+
 import base64
 import binascii
 from collections.abc import Mapping
 
 from quart import jsonify, request
 
-from astrbot.api import logger
 
 from ..core.config import (
     API_TYPES,
@@ -64,7 +65,7 @@ class PageAPI:
                 },
             )
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "personas", type(exc).__name__,
             )
             return _err("无法读取 Persona 列表", 500)
@@ -81,7 +82,7 @@ class PageAPI:
         except ValueError as exc:
             return _err(str(exc))
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "create_local_persona", type(exc).__name__,
             )
             return _err("无法新增本地角色", 500)
@@ -100,13 +101,14 @@ class PageAPI:
         except FileNotFoundError:
             return _err("本地没有这个角色", 404)
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "delete_local_persona", type(exc).__name__,
             )
             return _err("无法删除本地角色", 500)
 
     async def _character_exists(self, persona_id: str) -> bool:
-        """角色是否存在：AstrBot 有人设，或本地已有对应目录（只读，不建目录）。
+        """
+        角色是否存在：AstrBot 有人设，或本地已有对应目录（只读，不建目录）。
 
         本地角色没有人设 prompt，用它替代「prompt 非空」的存在性判断，否则上传参考图、
         保存手工摘要这些基础操作都会对本地角色返回「Persona 不存在」。
@@ -138,7 +140,7 @@ class PageAPI:
                 references=references,
             )
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "detail", type(exc).__name__,
             )
             return _err("无法读取 Persona 素材", 500)
@@ -164,7 +166,7 @@ class PageAPI:
         except (ValueError, binascii.Error):
             return _err("上传数据或图片格式无效")
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "upload", type(exc).__name__,
             )
             return _err("上传失败", 500)
@@ -177,13 +179,14 @@ class PageAPI:
         except (ValueError, FileNotFoundError):
             return _err("文件不存在或请求不安全", 404)
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "delete", type(exc).__name__,
             )
             return _err("删除失败", 500)
 
     async def preview(self):
-        """Persona 参考图：``size=thumb``（默认）给列表缩略图，``size=full`` 给灯箱原图。
+        """
+        Persona 参考图：``size=thumb``（默认）给列表缩略图，``size=full`` 给灯箱原图。
 
         列表用缩略图是因为一页十几张原图 base64 能有几十 MB，手机上永远转圈。
         """
@@ -201,7 +204,7 @@ class PageAPI:
         except (ValueError, FileNotFoundError):
             return _err("图片不存在", 404)
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "preview", type(exc).__name__,
             )
             return _err("无法读取图片", 500)
@@ -226,7 +229,7 @@ class PageAPI:
         except ValueError as exc:
             return _err(str(exc))
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "rebuild", type(exc).__name__,
             )
             return _err("无法重建外观摘要；请确认 Persona Prompt 和副脑 Provider 已配置", 500)
@@ -246,7 +249,7 @@ class PageAPI:
         except ValueError as exc:
             return _err(str(exc))
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "set_summary", type(exc).__name__,
             )
             return _err("无法保存外观摘要", 500)
@@ -268,7 +271,7 @@ class PageAPI:
         except (ValueError, FileNotFoundError):
             return _err("任务图片不存在", 404)
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "task_image", type(exc).__name__,
             )
             return _err("无法读取任务图片", 500)
@@ -282,7 +285,7 @@ class PageAPI:
                 limit = 30
             return _ok(tasks=self.plugin.store.list_tasks(limit))
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "tasks", type(exc).__name__,
             )
             return _err("无法读取任务列表", 500)
@@ -324,8 +327,12 @@ class PageAPI:
                 meta = provider.meta()
                 chat_providers.append({"id": str(meta.id), "model": str(meta.model or ""), "type": str(meta.type)})
             except Exception as exc:
-                logger.warning(
-                    "[Imago] PageAPI %s 失败 type=%s", "providers", type(exc).__name__,
+                provider_key = str(getattr(provider, "id", "") or type(provider).__name__)
+                logn(
+                    "warning",
+                    "[Imago] PageAPI %s 失败 type=%s provider=%s",
+                    "providers", type(exc).__name__, provider_key,
+                    _key=f"page_api:providers:{provider_key}",
                 )
                 continue
         optimizer = self.plugin.raw_config.get("optimizer_config", {}) or {}
@@ -418,7 +425,7 @@ class PageAPI:
         except (TypeError, ValueError):
             return _err("超时和参考图上限必须是有效整数")
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "save_providers", type(exc).__name__,
             )
             return _err("无法保存节点配置", 500)
@@ -442,7 +449,7 @@ class PageAPI:
         except (TypeError, ValueError) as exc:
             return _err(str(exc))
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "save_brain_providers", type(exc).__name__,
             )
             return _err("无法保存 Provider 选择", 500)
@@ -460,7 +467,7 @@ class PageAPI:
                 checkin_quota_max=policy.checkin_quota_max,
             )
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "quotas", type(exc).__name__,
             )
             return _err("无法读取绘图额度", 500)
@@ -474,14 +481,26 @@ class PageAPI:
             rows = self.plugin.quota_store.set_many(
                 items,
                 load_config(self.plugin.raw_config).quota,
-                prune=True,  # 页面上删掉的行要真的消失，否则填错的 ID 永远清不掉
             )
             return _ok("绘图额度已保存", quotas=rows)
         except (TypeError, ValueError) as exc:
             return _err(str(exc))
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "[Imago] PageAPI %s 失败 type=%s", "save_quotas", type(exc).__name__,
             )
             return _err("无法保存绘图额度", 500)
+
+    async def prune_inactive_quotas(self):
+        try:
+            policy = load_config(self.plugin.raw_config).quota
+            removed = self.plugin.quota_store.prune_inactive()
+            rows = self.plugin.quota_store.list_rows(policy)
+            message = f"已删除 {removed} 个不活跃账号" if removed else "没有不活跃账号"
+            return _ok(message, quotas=rows, removed=removed)
+        except Exception as exc:
+            logn("warning",
+                "[Imago] PageAPI %s 失败 type=%s", "prune_inactive_quotas", type(exc).__name__,
+            )
+            return _err("无法删除不活跃账号", 500)
 

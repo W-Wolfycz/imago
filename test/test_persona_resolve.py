@@ -1,17 +1,24 @@
-"""跨版本 persona 解析的兼容层。
+"""
+跨版本 persona 解析的兼容层。
 
-本文件守 `resolve_persona` 的**两条路径**：AstrBot 4.29 的旧签名（传
-`conversation_persona_id`、返回 4 元组）与 4.30 的新签名（只传 `umo`/`platform_name`、
-返回 3 元组且不再处理对话级人格）。
+本文件守 `resolve_persona` 的**两条路径**：AstrBot 4.29 的旧签名（传 `conversation_persona_id`、
+返回 4 元组）与 4.30 的新签名（只传 `umo`/`platform_name`、返回 3 元组且不再处理对话级人格）。
 
-「走了哪条路径」不是靠结果猜的：每组输入都断言 fake 实际收到的关键字——
-带 `conversation_persona_id` 说明走的是 TypeError 回退，不带说明走的是新签名分支。
+「走了哪条路径」不是靠结果猜的：
+每组输入都断言 fake 实际收到的关键字——带 `conversation_persona_id` 说明走的是 TypeError 回退，
+不带说明走的是新签名分支。
 """
 
 import asyncio
+import sys
+import types
 import unittest
+from unittest.mock import patch
 
-from imago.core.persona_resolve import SESSION_OVERRIDE_KEY, resolve_persona
+from imago.core import persona_resolve
+from imago.core.persona_resolve import (
+    PERSONA_OVERRIDE_KEYS, SESSION_OVERRIDE_KEY, resolve_persona,
+)
 
 
 class _Overrides:
@@ -33,10 +40,11 @@ class _Overrides:
 
 
 class LegacyManager:
-    """AstrBot 4.29 行为：session 强制 > 对话级 > 配置默认，返回 4 元组。
+    """
+    AstrBot 4.29 行为：session 强制 > 对话级 > 配置默认，返回 4 元组。
 
-    `conversation_persona_id` / `platform_name` 必须没有默认值——兼容层正是靠
-    「少传一个就 TypeError」识别旧版的。
+    `conversation_persona_id` / `platform_name` 必须没有默认值——兼容层正是靠「少传一个就 TypeError」
+    识别旧版的。
     """
 
     def __init__(self, *, default_id, personas, session_id=None):
@@ -91,15 +99,7 @@ PERSONAS = [
 
 class PersonaResolveTests(unittest.TestCase):
     def test_resolve_persona(self):
-        """测 `resolve_persona`：吸收 4.29/4.30 的签名与返回值差异。
-
-        改错会怎样：4.30 上直接 TypeError/ValueError 崩掉出图；或者补对话级补错，
-        把用户在当前会话强制的人设顶掉、把已删除的人格换成空——两种都只在出图结果里
-        才看得见，页面和日志都正常。
-
-        覆盖分支：4.29 回退（对话级 / 会话强制 / 无对话级）、4.30 新签名（补对话级 /
-        会话强制优先 / 对话级已删除 / 与配置结果相同 / overrides 读不到的三形态）。
-        """
+        """`resolve_persona` 在新签名宿主上崩掉或把会话强制人设顶掉，只会在出图结果里看到。"""
         def run(manager, conversation_persona_id):
             return asyncio.run(
                 resolve_persona(
@@ -192,6 +192,85 @@ class PersonaResolveTests(unittest.TestCase):
                 self.assertEqual(len(manager.received), 1, f"{label}: 应只成功解析一次")
                 got_legacy_kwarg = "conversation_persona_id" in manager.received[0]
                 self.assertEqual(got_legacy_kwarg, expects_legacy_kwarg, label)
+
+
+def _fake_module_tree(get_overrides):
+    """注入 astrbot / astrbot.core / astrbot.core.session_overrides 三层假模块。"""
+    astrbot = types.ModuleType("astrbot")
+    core = types.ModuleType("astrbot.core")
+    session_overrides = types.ModuleType("astrbot.core.session_overrides")
+    session_overrides.get_overrides = get_overrides
+    astrbot.core = core
+    core.session_overrides = session_overrides
+    return {
+        "astrbot": astrbot,
+        "astrbot.core": core,
+        "astrbot.core.session_overrides": session_overrides,
+    }
+
+
+class OverrideReaderTests(unittest.TestCase):
+    def test_override_reader(self):
+        """`_override_reader` 模块路径写错会一路退回 acm 兜底，4.30 上会话强制人设保护静默失效。"""
+        async def fake_get_overrides(umo):
+            return {}
+
+        class WithAcm:
+            class acm:
+                @staticmethod
+                async def get_overrides(umo):
+                    return {}
+
+        with patch.dict(sys.modules, _fake_module_tree(fake_get_overrides)):
+            self.assertIs(persona_resolve._override_reader(None), fake_get_overrides)
+
+        # 没有 session_overrides 模块时退到 acm.get_overrides
+        with patch.dict(sys.modules, {"astrbot.core.session_overrides": None}):
+            reader = persona_resolve._override_reader(WithAcm())
+        self.assertTrue(callable(reader))
+        self.assertIsNot(reader, fake_get_overrides)
+
+        # 两样都没有 → None
+        with patch.dict(sys.modules, {"astrbot.core.session_overrides": None}):
+            self.assertIsNone(persona_resolve._override_reader(object()))
+
+
+class SessionOverrideTests(unittest.TestCase):
+    def test_session_override_persona_id(self):
+        """
+        `_session_override_persona_id` 读不到会返回 None，对话里的旧 persona 顶掉用户强制的人设。
+        """
+        primary, secondary = PERSONA_OVERRIDE_KEYS
+
+        def run(raw_or_exc, *, reader=True):
+            async def fake_read(umo):
+                if isinstance(raw_or_exc, Exception):
+                    raise raw_or_exc
+                return raw_or_exc
+
+            reader_fn = fake_read if reader else None
+            with patch.object(persona_resolve, "_override_reader", lambda manager: reader_fn):
+                return asyncio.run(persona_resolve._session_override_persona_id(None, "umo"))
+
+        cases = [
+            ({primary: "persona_alt"}, "persona_alt"),
+            ({secondary: "persona_alt"}, "persona_alt"),
+            ({secondary: " persona_alt  "}, "persona_alt"),
+            ({"overrides": {primary: "persona_alt"}}, "persona_alt"),
+            ({"overrides": {secondary: "persona_alt"}}, "persona_alt"),
+            ({primary: ""}, None),
+            ({primary: "   "}, None),
+            ({primary: 123}, None),
+            ({}, None),
+            (["not", "a", "dict"], None),
+            (RuntimeError("boom"), None),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(run(raw), expected)
+
+        # reader 拿不到（旧版宿主）→ None
+        self.assertIsNone(run({primary: "persona_alt"}, reader=False))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,6 @@ class ConfigurationError(ImagoError):
     code = "configuration_missing"
 
 
-
 class ReferenceImageError(ImagoError):
     code = "reference_invalid"
 
@@ -23,7 +22,6 @@ class ProviderError(ImagoError):
         self.status = status
 
 
-
 class UnsupportedResponse(ProviderError):
     code = "unsupported_response"
 
@@ -32,7 +30,6 @@ class NoOutputError(UnsupportedResponse):
     """Provider 请求已完成，但响应中没有可用图片。"""
 
     code = "no_output"
-
 
 
 class DuplicateImage(ImagoError):
@@ -112,7 +109,7 @@ def safe_creation_error_message(exc: BaseException) -> str:
             return message
     if message in _REFERENCE_ERROR_MESSAGES:
         return message
-    # “参考图 HTTP <3 位状态码>” 只含状态码，不包含 URL/路径/平台信息。
+    # 「参考图 HTTP <3 位状态码>」 只含状态码，不包含 URL/路径/平台信息。
     if message.startswith("参考图 HTTP "):
         status = message[len("参考图 HTTP "):]
         if len(status) == 3 and status.isdigit():

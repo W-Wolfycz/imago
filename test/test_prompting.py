@@ -1,4 +1,5 @@
-"""prompt 组装与输出判据的单元测试。
+"""
+prompt 组装与输出判据的单元测试。
 
 组织方式：**一个被测函数一个测试**，测试内用 `subTest` 跑多组输入。
 """
@@ -7,6 +8,7 @@ import unittest
 
 from imago.core.prompting import (
     BASIS_LABELS,
+    caption_speaker_note,
     compose_persona_prompt,
     provider_supports_image,
     resolve_style,
@@ -18,14 +20,7 @@ from imago.core.prompting import (
 
 class SummaryUsabilityTests(unittest.TestCase):
     def test_usable_summary(self):
-        """测 `usable_summary`：判断模型输出能不能当外观摘要存下来。
-
-        改错会怎样：拒答/反问被当成摘要存进缓存，这个角色此后一直用那句话出图，
-        页面还标成「自动摘要」——比生成失败难查得多。
-
-        覆盖分支：正常摘要（正向判据命中）、长度下限、`EMPTY` 前缀、问号（反问两种
-        措辞）、`None` 与非字符串。
-        """
+        """`usable_summary` 放行拒答或反问会被当摘要存进缓存，角色此后一直用那句话出图。"""
         cases = [
             ("正常摘要", "白发少女，长直发扎成双马尾，深红瞳孔，白色露肩连衣裙。", True),
             ("长度下限", "白发", False),
@@ -41,13 +36,7 @@ class SummaryUsabilityTests(unittest.TestCase):
                 self.assertEqual(usable_summary(text), expected)
 
     def test_provider_supports_image(self):
-        """测 `provider_supports_image`：按 modalities 判断 Provider 能不能看图。
-
-        改错会怎样：纯文本模型被放行，识图请求白跑一次，模型回一句「暂无视觉资料」，
-        用户以为图有问题；反过来能看图的模型被拦，识图功能直接不可用。
-
-        覆盖分支：只有 text、含 image、大小写/空白、空模态列表、非 dict、None。
-        """
+        """`provider_supports_image` 判错会让纯文本模型白跑识图，或把能看图的模型拦掉。"""
         cases = [
             ("只有 text", {"modalities": ["text"]}, False),
             ("含 image", {"modalities": ["text", "image"]}, True),
@@ -66,13 +55,7 @@ class SummaryUsabilityTests(unittest.TestCase):
 
 class PromptAssemblyTests(unittest.TestCase):
     def test_summary_user_prompt(self):
-        """测 `summary_user_prompt`：拼摘要阶段的 user 内容。
-
-        改错会怎样：给空资料块留空标签，模型会当成「给了素材没给任务」而反问；
-        把空内容当成有效资料喂进去，摘要会凭空编造。
-
-        覆盖分支：只有证据、两者都空、只有人设、纯空白按缺失、两者都有（人设在前）。
-        """
+        """`summary_user_prompt` 留空资料块会让模型反问，把空内容当资料会让摘要凭空编造。"""
         evidence_only = summary_user_prompt("", "白发少女，深红瞳孔")
         self.assertIn("<visual_evidence>", evidence_only)
         self.assertNotIn("<persona_prompt>", evidence_only)
@@ -93,13 +76,7 @@ class PromptAssemblyTests(unittest.TestCase):
         self.assertLess(both.index("<persona_prompt>"), both.index("<visual_evidence>"))
 
     def test_vision_user_prompt(self):
-        """测 `vision_user_prompt`：拼识图阶段的 user 内容。
-
-        改错会怎样：把 3 张说成 1 张、或把 1 张说成「比较这 N 张」，模型要么误判
-        参考图数量、要么做无意义的「比较」。
-
-        覆盖分支：单图措辞、多图带真实数量、数量不写死、0 与负数钳位到 1。
-        """
+        """`vision_user_prompt` 数量写错会让模型误判参考图张数或做无意义的比较。"""
         single = vision_user_prompt(1)
         self.assertNotIn("张角色参考图里的人物外观证据，先写", single)
         self.assertIn("这张", single)
@@ -112,14 +89,7 @@ class PromptAssemblyTests(unittest.TestCase):
         self.assertEqual(vision_user_prompt(-2), single)
 
     def test_compose_persona_prompt(self):
-        """测 `compose_persona_prompt`：组合最终的 Persona 图片 prompt。
-
-        改错会怎样：少列一个角色＝该角色只靠参考图出现，容易变成路人或消失；
-        降级时漏注入后缀＝副脑关闭后构图完全失控；正常路径误注入后缀＝重复约束。
-
-        覆盖分支：单人、多人逐角色列出、`primary_label` 为空时的占位、
-        `fallback_suffix` 关闭/开启、风格为 default 时只注入视角后缀。
-        """
+        """`compose_persona_prompt` 少列一个角色会让他变成路人，降级时漏后缀会让构图失控。"""
         single = compose_persona_prompt("白发红瞳", "两人并肩看海")
         self.assertIn("Character identity (stable): 白发红瞳", single)
         self.assertIn("Current scene: 两人并肩看海", single)
@@ -148,12 +118,8 @@ class PromptAssemblyTests(unittest.TestCase):
 
 class StyleResolutionTests(unittest.TestCase):
     def test_resolve_style(self):
-        """测 `resolve_style`：决定本轮生效的成像基准。
-
-        改错会怎样：配置非 auto 时放过主 LLM 传的基准，等于配置被悄悄绕开；配置 auto
-        时把非法值当真，基准落到未收录项、实际走通用口径——两种都只在出图风格上体现。
-
-        覆盖分支：配置非 auto（丢弃请求值）、auto + 合法基准、auto + 非法/空/default。
+        """
+        `resolve_style` 配置非 auto 时放过 LLM 的基准等于配置被绕开，非法值会被当真走通用口径。
         """
         cases = [
             ("配置优先", "realistic", "cg3d", "realistic"),
@@ -169,6 +135,18 @@ class StyleResolutionTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(resolve_style(configured, requested), expected)
         self.assertTrue(BASIS_LABELS)
+
+    def test_caption_speaker_note(self):
+        """`caption_speaker_note` 出镜角色与说话人不同时不加说明，配文会串成出镜角色的口吻。"""
+        self.assertEqual(caption_speaker_note("角色甲", "角色甲"), "")
+        self.assertEqual(caption_speaker_note("", "角色甲"), "")
+        self.assertEqual(caption_speaker_note("角色甲", ""), "")
+        self.assertEqual(caption_speaker_note("  ", "  "), "")
+
+        note = caption_speaker_note("角色甲", "会话角色")
+        self.assertIn("角色甲", note)
+        self.assertIn("不是你本人", note)
+        self.assertIn("不要以对方的口吻", note)
 
 
 if __name__ == "__main__":

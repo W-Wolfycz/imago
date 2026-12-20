@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .log_throttle import log, logn
+
 import asyncio
 import hashlib
 import re
@@ -8,7 +10,6 @@ import uuid
 from pathlib import Path
 
 import aiohttp
-from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import At, Image, Plain
 from astrbot.api.provider import ProviderRequest
@@ -40,7 +41,9 @@ from .core.errors import (
 from .core.models import DrawTask, GenerationRequest, ImageInput, ImageResult, TaskStage, TaskState
 from .core.network import fetch_reference, materialize_result
 from .core.persona_resolve import resolve_persona
-from .core.persona_lookup import companion_capacity, match_personas, suggest_personas
+from .core.persona_lookup import (
+    companion_capacity, match_personas, split_photo_target, suggest_personas,
+)
 from .core.images import REFERENCE_MIME, is_animated, shrink
 from .core.references import ReferencePlanner, quoted_reply_missing_images
 from .core.prompting import (
@@ -50,6 +53,7 @@ from .core.prompting import (
     SUMMARY_SYSTEM,
     VISION_SYSTEM,
     caption_system_text,
+    caption_speaker_note,
     compose_persona_prompt,
     merge_camera_request,
     optimizer_system,
@@ -73,14 +77,14 @@ from .services.quota_store import QuotaStore, terminal_refund_amount
 from .services.scheduler import TaskScheduler
 
 PENDING_DRAW = "🎨 收到灵感，正在绘制，请稍后…… ✨"
-PENDING_PHOTO = "📸 正在为当前人设「{persona}」拍摄，请稍后……"
+PENDING_PHOTO = "📸 正在为「{persona}」拍摄，请稍后……"
 # 事件阶段（命令/工具处理链内）远程参考图下载的总时长上限。会话层
 # ClientTimeout(total=None, connect=15) 没有读超时，必须在此兜底，避免
 # stalling 服务器把命令处理器挂死；后台任务路径由任务总超时兜底。
 FOREGROUND_REFERENCE_TIMEOUT = 30.0
 
 
-@register("imago", "Wolfycz", "异步图片生成与 Persona 素材管理", "1.4.2")
+@register("imago", "Wolfycz", "异步图片生成与 Persona 素材管理", "1.4.3")
 class Imago(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
@@ -122,12 +126,12 @@ class Imago(Star):
     }
 
     def _migrate_provider_template_keys(self) -> None:
-        """给 providers 条目补齐 AstrBot 管理页要求的模板键并落盘。
+        """
+        给 providers 条目补齐 AstrBot 管理页要求的模板键并落盘。
 
-        AstrBot 管理页校验 ``template_list`` 时要求每个条目带 ``__template_key``
-        （值为 schema 中定义的模板名）；插件 WebUI 保存的条目没有该字段，会导致
-        管理页报“找不到对应模板”。这里为缺失模板键的条目补齐 ``provider`` 并
-        落盘，保证两种 UI 保存的数据互相兼容。
+        AstrBot 管理页校验 ``template_list`` 时要求每个条目带 ``__template_key``（值为 schema
+        中定义的模板名）；插件 WebUI 保存的条目没有该字段，会导致管理页报「找不到对应模板」。
+        这里为缺失模板键的条目补齐 ``provider`` 并落盘，保证两种 UI 保存的数据互相兼容。
         """
         raw = self.raw_config
         if not isinstance(raw, dict):
@@ -147,7 +151,7 @@ class Imago(Star):
             try:
                 save_fn()
             except Exception:
-                logger.warning("[Imago] providers 模板键补齐已应用，但落盘失败（仅本次运行生效）")
+                log("warning", "[Imago] providers 模板键补齐已应用，但落盘失败（仅本次运行生效）")
 
     async def initialize(self):
         self._migrate_provider_template_keys()
@@ -170,6 +174,7 @@ class Imago(Star):
             ("/imago/providers/save", api.save_providers, ["POST"], "保存图片节点配置"),
             ("/imago/providers/brain", api.save_brain_providers, ["POST"], "保存副脑/识图选择"),
             ("/imago/quotas", api.quotas, ["GET"], "获取绘图额度列表"),
+            ("/imago/quotas/prune-inactive", api.prune_inactive_quotas, ["POST"], "删除不活跃额度账号"),
             ("/imago/quotas/save", api.save_quotas, ["POST"], "保存绘图额度列表"),
         ):
             self.context.register_web_api(route, handler, methods, desc)
@@ -179,12 +184,12 @@ class Imago(Star):
         try:
             timezone_name = str(self.context.get_config().get("timezone", "")).strip()
         except Exception as exc:
-            logger.warning("[Imago] 读取时区配置失败 type=%s", type(exc).__name__)
+            log("warning", "[Imago] 读取时区配置失败 type=%s", type(exc).__name__)
             timezone_name = ""
         today, failed = day_key(timezone_name)
         if failed and not getattr(self, "_quota_tz_warned", False):
             self._quota_tz_warned = True
-            logger.warning("[Imago] 时区 %r 无法解析，按本地时区计算日期", timezone_name)
+            log("warning", "[Imago] 时区 %r 无法解析，按本地时区计算日期", timezone_name)
         return today
 
     @staticmethod
@@ -211,7 +216,9 @@ class Imago(Star):
             decision = self._quota_access(event)
         except QuotaError as exc:
             # 配额不可查询时保留全部生成工具：宁可让用户点一下被拒，也不要先隐藏功能
-            logger.debug("[Imago] 配额查询失败，本轮不裁剪生成工具 reason=%s", exc)
+            logn("warning", "[Imago] 配额查询失败，本轮不裁剪生成工具 reason=%s", exc,
+                 _key=f"quota_access:{self._log_prefix(event)}")
+            return
         else:
             if decision is None or decision.allowed:
                 return
@@ -231,7 +238,7 @@ class Imago(Star):
 
     def _debug(self, message, *args):
         # 日志等级统一在 WebUI 插件详情页调整（运行期生效）。
-        logger.debug(message, *args)
+        log("debug", message, *args)
 
     def _scheduler_debug(self, task, message, *args):
         safe_args = tuple(
@@ -248,31 +255,45 @@ class Imago(Star):
             try:
                 return f"[Imago][platform:{event.get_platform_id()}]"
             except Exception as exc:
-                logger.debug(
+                log("debug",
                     "[Imago] 取 platform_id 失败，前缀退回模块名 type=%s", type(exc).__name__,
                 )
         return "[Imago]"
 
     def _provider_error(self, provider, exc, task):
-        logger.warning("%s 模型失败 type=%s node=%s model=%s status=%s detail=%s", self._log_prefix(task.runtime.get("source_event")), type(exc).__name__, provider.id, provider.model, getattr(exc, "status", None), redact(str(exc)))
+        logn(
+            "warning",
+            "%s 模型失败 type=%s node=%s model=%s status=%s detail=%s",
+            self._log_prefix(task.runtime.get("source_event")),
+            task.id[:8],
+            type(exc).__name__,
+            provider.id,
+            provider.model,
+            getattr(exc, "status", None),
+            redact(str(exc)),
+            _key=f"provider_error:{provider.id}",
+        )
 
     def _decorate_error(self, message, exc):
-        logger.error("[Imago] %s: %s", message, redact(str(exc)))
+        log("error", "[Imago] %s: %s", message, redact(str(exc)))
 
     @staticmethod
     def _safe_creation_error(exc: Exception) -> str:
-        """只向用户和主 LLM 返回任务创建阶段的可公开原因（逻辑在 core/errors.py）。
+        """
+        只向用户和主 LLM 返回任务创建阶段的可公开原因（逻辑在 core/errors.py）。
 
-        用户看到的是通用文案，但真因必须进日志：否则「任务参数无效」会把所有失败
-        都抹成同一种，线上既不知道是哪一步失败，也无法判断该修哪里。
+        用户看到的是通用文案，但真因必须进日志：否则「任务参数无效」会把所有失败都抹成同一种，
+        线上既不知道是哪一步失败，也无法判断该修哪里。
         """
         message = safe_creation_error_message(exc)
         detail = redact(str(exc)).strip()
         if detail and message != detail:
-            logger.warning(
+            logn(
+                "warning",
                 "[Imago] 任务创建失败并已转通用文案 type=%s reason=%s",
                 type(exc).__name__,
                 detail[:300],
+                _key=f"creation_error:{type(exc).__name__}",
             )
         return message
 
@@ -288,7 +309,7 @@ class Imago(Star):
         except Exception as exc:
             # 查询失败会让去重保护静默失效（同轮两次工具调用各建一个任务、各扣一次额度），
             # 至少要留下可诊断的痕迹。
-            logger.warning(
+            logn("warning",
                 "[Imago] 查询会话任务失败，本轮按无记录处理 type=%s", type(exc).__name__,
             )
             return []
@@ -392,7 +413,7 @@ class Imago(Star):
                 except Exception as exc:
                     # 查不到人设时 AstrBot 的实现可能直接抛（如 StopIteration）。
                     # 对本地角色来说"没有人设"是正常情况，不能让它变成 500。
-                    logger.debug(
+                    log("debug",
                         "[Imago] 查询人设失败，按无人设处理 method=%s type=%s",
                         method_name,
                         type(exc).__name__,
@@ -444,12 +465,12 @@ class Imago(Star):
         return hashlib.sha256(image.data).digest()
 
     async def _load_reference(self, source: str, *, foreground: bool = True) -> ImageInput:
-        """下载一张参考图：体积上限与私网开关只在这里定义一次。
+        """
+        下载一张参考图：体积上限与私网开关只在这里定义一次。
 
-        ``foreground=True``（命令/工具处理链）必须带总时长兜底——会话层 ClientTimeout
-        没有读超时，漏掉 wait_for 会让命令处理器挂在 stalling 的上游上。
-        后台任务路径传 ``foreground=False``：那里已有任务级总超时，套 30 秒会让一张慢图
-        直接把整个任务判成失败。
+        ``foreground=True``（命令/工具处理链）必须带总时长兜底——会话层 ClientTimeout 没有读超时，
+        漏掉 wait_for 会让命令处理器挂在 stalling 的上游上。后台任务路径传 ``foreground=False``：
+        那里已有任务级总超时，套 30 秒会让一张慢图直接把整个任务判成失败。
         """
         cfg = load_config(self.raw_config)
         pending = fetch_reference(
@@ -530,7 +551,7 @@ class Imago(Star):
         try:
             provider = self.context.get_provider_by_id(provider_id)
         except Exception as exc:
-            logger.debug("[Imago] 查询 Provider 能力失败 type=%s", type(exc).__name__)
+            log("debug", "[Imago] 查询 Provider 能力失败 type=%s", type(exc).__name__)
             return None
         return provider_supports_image(getattr(provider, "provider_config", None))
 
@@ -569,7 +590,8 @@ class Imago(Star):
         return self.store.set_summary(persona_id, prompt, summary, manual=False, reference_names=names)["summary"]
 
     async def _session_persona(self, umo: str, platform_name: str = "") -> tuple[str, str]:
-        """会话当前生效人设的 ``(persona_id, prompt)``；取不到返回空串，不抛异常。
+        """
+        会话当前生效人设的 ``(persona_id, prompt)``；取不到返回空串，不抛异常。
 
         出图主体与配文共用同一套解析（session 强制 → conversation persona → 配置默认，
         含 webchat 分支），避免各写一遍时漏掉分支导致人设错位。
@@ -585,7 +607,7 @@ class Imago(Star):
                 conversation = await conversation_manager.get_conversation(umo, cid)
                 conversation_persona_id = getattr(conversation, "persona_id", None) or None
         except Exception as exc:
-            logger.debug(
+            log("debug",
                 "[Imago] 读取会话当前对话的人设失败，按未设置处理 type=%s", type(exc).__name__,
             )
         persona_id, persona = await resolve_persona(
@@ -615,7 +637,8 @@ class Imago(Star):
         return persona_id, prompt
 
     async def _resolve_character(self, name: str) -> str:
-        """把用户输入的角色名解析成已存在的角色（完全匹配，失败时给最接近的候选）。
+        """
+        把用户输入的角色名解析成已存在的角色（完全匹配，失败时给最接近的候选）。
 
         与合照提交同一套规则：不做模糊替换，否则打错一个字就会把图传到别的角色名下。
         """
@@ -631,10 +654,11 @@ class Imago(Star):
         raise ConfigurationError(f"本地没有找到角色：{query}（可用：{usable}{hint}）")
 
     async def _resolve_companions(self, names, *, exclude: str = "") -> list[tuple[str, str]]:
-        """把角色名解析成 ``(persona_id, prompt)``；查不到直接报错。
+        """
+        把角色名解析成 ``(persona_id, prompt)``；查不到直接报错。
 
-        合照里少一个人要等出图才看得出来，比提交时报错难排查得多，所以这里不做
-        "找不到就退回单人"的降级。
+        合照里少一个人要等出图才看得出来，比提交时报错难排查得多，
+        所以这里不做"找不到就退回单人"的降级。
         """
         known = await self.list_character_ids()
         capacity, slots = self.companion_capacity()
@@ -675,17 +699,17 @@ class Imago(Star):
         self, event, prompt: str, *, persona=False, resolved_persona=None, companions=(),
         count=1, aspect_ratio="", size="", extra_params="", style="", plain_draw_tool=False,
     ):
-        """创建后台绘图/Persona 图片任务。
+        """
+        创建后台绘图/Persona 图片任务。
 
         引用消息在事件阶段前台解析（extractor 依赖事件生命周期内的平台能力，
-        推迟到后台可能返回空导致静默丢图），失败在扣额度/调度之前抛出，不会先
-        扣费后因引用图失败而退款。HTTP 正文 URL 与明确 Image 的远程下载仍保留
-        后台延迟解析。
+        推迟到后台可能返回空导致静默丢图），失败在扣额度/调度之前抛出，
+        不会先扣费后因引用图失败而退款。HTTP 正文 URL 与明确 Image 的远程下载仍保留后台延迟解析。
 
-        `style` 是主 LLM 传的风格参数，`plain_draw_tool` 标记本次调用来自
-        generate_image 工具（普通绘图据此走副脑逻辑；Persona 出镜任务本就按副脑
-        配置处理，不需要该标记）。两者最终是否生效由 `_prepare` 里的
-        `resolve_style` 与配置裁决，`/画` 指令两者都不传。
+        `style` 是主 LLM 传的风格参数，
+        `plain_draw_tool` 标记本次调用来自 generate_image 工具（普通绘图据此走副脑逻辑；
+        Persona 出镜任务本就按副脑配置处理，不需要该标记）。
+        两者最终是否生效由 `_prepare` 里的 `resolve_style` 与配置裁决，`/画` 指令两者都不传。
         """
         if not prompt.strip(): raise ValueError("提示词不能为空")
         count = max(1, min(4, int(count)))
@@ -709,7 +733,7 @@ class Imago(Star):
         )
         if self._is_duplicate_submission(event, fingerprint, trigger_message_id):
             # 用户可感知事件（「第二张图没出现」）：INFO 留痕便于线上排查，不写消息 ID。
-            logger.info(
+            log("info",
                 "%s 忽略重复绘图请求 kind=%s（同一条用户消息或同内容任务已在处理中）",
                 self._log_prefix(event),
                 "persona" if persona else "draw",
@@ -776,7 +800,7 @@ class Imago(Star):
                 raise QuotaError(decision.reason)
             charged = decision.charged
         task.runtime["quota_charged"] = charged
-        logger.info(
+        log("info",
             "%s task=%s 已接管本地参考图 count=%d bytes=%d，引用图前台解析=%d，待后台解析=%d",
             self._log_prefix(event),
             task.id[:8],
@@ -785,7 +809,7 @@ class Imago(Star):
             reply_resolved,
             len(background_deferred),
         )
-        # 参考图解析清单（脱敏来源）：用于定位“指令传图未生效”类问题的
+        # 参考图解析清单（脱敏来源）：用于定位「指令传图未生效」类问题的
         # 来源分解（本地组件/引用消息/正文 URL/明确远程图）。
         deferred_detail = ",".join(
             f"{item.get('kind')}:{redact_debug(str(item.get('source', '') or 'reply'))}"
@@ -814,15 +838,16 @@ class Imago(Star):
         ).plan(components)
 
     async def _resolve_reply_deferred(self, references, seen, event, component, *, strict) -> None:
-        """用原 event 解析引用消息图片，sha256 去重后并入 references。
+        """
+        用原 event 解析引用消息图片，sha256 去重后并入 references。
 
-        _submit 事件阶段前台、_resolve_deferred_references 后台兜底与
-        ref-upload _event_references 三处复用同一逻辑：
+        _submit 事件阶段前台、
+        _resolve_deferred_references 后台兜底与 ref-upload _event_references 三处复用同一逻辑：
         - extractor 依赖事件生命周期内的平台能力（OneBot get_msg / get_image），
           必须在事件结束前调用，后台事件结束后调用可能返回空；
-        - 严格模式只在“完全取不到引用内容”时抛“引用消息图片无法获取”：取到图片
-          就接管；取到正文（非图片占位）说明引用消息存在且不含图，按纯文生图继续
-          （用户回复一条文字消息后要求画图是常见用法，不应整轮失败）；
+        - 严格模式只在「完全取不到引用内容」时抛「引用消息图片无法获取」：取到图片就接管；
+          取到正文（非图片占位）说明引用消息存在且不含图，
+          按纯文生图继续（用户回复一条文字消息后要求画图是常见用法，不应整轮失败）；
         - 拿到 source 后仍走 fetch_reference（SSRF/大小校验）与 sha256 去重；
         - 失败向上传播，由调用方决定失败时机（_submit 在扣额度/调度前抛出）。
         """
@@ -844,7 +869,7 @@ class Imago(Star):
                     quoted_text = str(await extract_quoted_message_text(event, component) or "")
                 except Exception as exc:
                     # 取不到正文时按「无可检查内容」处理，会走 strict 失败分支
-                    logger.debug("[Imago] 读取引用消息正文失败 type=%s", type(exc).__name__)
+                    log("debug", "[Imago] 读取引用消息正文失败 type=%s", type(exc).__name__)
                     quoted_text = ""
             if quoted_reply_missing_images(
                 strict=strict, image_sources=sources, quoted_text=quoted_text
@@ -915,13 +940,14 @@ class Imago(Star):
             await add_source(source, strict=bool(item.get("strict", True)))
 
     async def _event_references(self, components, event=None):
-        """ref-upload 路径：事件阶段接管明确 Image 组件并按来源分类（复用 ReferencePlanner）。
+        """
+        ref-upload 路径：事件阶段接管明确 Image 组件并按来源分类（复用 ReferencePlanner）。
 
-        本地路径/file: 直接读入；data:/base64:// 立即解码；HTTP(S) 走
-        ``fetch_reference``（含 imago 自身 SSRF 校验与大小限制），不调用 converter；
-        仅裸文件名 / 无可用来源才用 ``convert_to_file_path()`` 接管，且 converter 结果
-        必须本地读取，HTTP 绝不交给 converter。引用消息的远程/OneBot fallback 保留
-        extractor 路径。严格失败不吞掉。
+        本地路径/file: 直接读入；data:/base64:// 立即解码；HTTP(S)
+        走 ``fetch_reference``（含 imago 自身 SSRF 校验与大小限制），不调用 converter；
+        仅裸文件名 / 无可用来源才用 ``convert_to_file_path()`` 接管，且 converter 结果必须本地读取，
+        HTTP 绝不交给 converter。引用消息的远程/OneBot fallback 保留 extractor 路径。
+        严格失败不吞掉。
         """
         references = []
         seen = set()
@@ -934,7 +960,7 @@ class Imago(Star):
 
         async def add_source(source, *, strict=False):
             try:
-                image = await self._load_reference(source, foreground=False)
+                image = await self._load_reference(source, foreground=True)
                 add_local(image)
                 return True
             except Exception as exc:
@@ -967,10 +993,11 @@ class Imago(Star):
         return references
 
     async def _describe_references(self, task: DrawTask) -> str:
-        """用识图 Provider 描述显式参考图（reference_caption 开关启用时）。
+        """
+        用识图 Provider 描述显式参考图（reference_caption 开关启用时）。
 
-        复用任务输入缓存中已落盘的参考图文件（persist_task_inputs 的产物），
-        最多取前 3 张；识图失败/未配置/超时返回空串，静默降级不阻断任务。
+        复用任务输入缓存中已落盘的参考图文件（persist_task_inputs 的产物），最多取前 3 张；
+        识图失败/未配置/超时返回空串，静默降级不阻断任务。
         """
         cfg = load_config(self.raw_config)
         provider_id = (cfg.vision_provider_id or "").strip()
@@ -985,7 +1012,7 @@ class Imago(Star):
                     image_paths.append(str(directory / name))
         except Exception as exc:
             # 参考图路径构造失败 → 本轮识图跳过，出图仍继续（用户可见的外观可能退化）
-            logger.warning(
+            logn("warning",
                 "[Imago] 构造识图输入失败，本轮跳过参考图描述 type=%s reason=%s",
                 type(exc).__name__, redact(str(exc)),
             )
@@ -1112,8 +1139,8 @@ class Imago(Star):
                 except Exception as exc:
                     # 副脑失败降级：保留原始画面描述继续生成，不因副脑失败终止任务。
                     # 降级原因只记日志与 runtime，不进 task.errors（避免被误报为
-                    # “部分图片绘制失败”）。
-                    logger.warning(
+                    # 「部分图片绘制失败」）。
+                    logn("warning",
                         "%s task=%s 副脑调用失败，降级使用原始画面描述 type=%s",
                         self._log_prefix(task.runtime.get("source_event")),
                         task.id[:8],
@@ -1185,8 +1212,8 @@ class Imago(Star):
                 task.request.prompt = optimized
             except Exception as exc:
                 # 与 Persona 路径同策略：副脑失败不终止任务，降级原因只进日志与
-                # runtime，不算作“部分图片绘制失败”。
-                logger.warning(
+                # runtime，不算作「部分图片绘制失败」。
+                logn("warning",
                     "%s task=%s 副脑调用失败，降级使用原始画面描述 type=%s",
                     self._log_prefix(task.runtime.get("source_event")),
                     task.id[:8],
@@ -1214,7 +1241,7 @@ class Imago(Star):
             redact_debug(task.request.prompt),
             redact_debug(task.request.extra_params),
         )
-        logger.info(
+        log("info",
             "%s task=%s 参考图准备完成 explicit_count=%d persona_pool=%d bytes=%d",
             self._log_prefix(task.runtime.get("source_event")),
             task.id[:8],
@@ -1228,11 +1255,12 @@ class Imago(Star):
             task.runtime["caption_pregen_task"] = asyncio.create_task(self._pregen_caption(task))
 
     async def _session_persona_prompt(self, task: DrawTask) -> str:
-        """解析当前会话生效人设的 prompt（普通绘图任务没有 task.persona_prompt）。
+        """
+        解析当前会话生效人设的 prompt（普通绘图任务没有 task.persona_prompt）。
 
-        复用 AstrBot PersonaManager 的会话人设解析（session 强制 → conversation
-        persona → provider 默认，含 webchat 特殊分支），保证配文口吻与正常对话
-        人格一致；解析失败返回空串，回退通用助手口吻。
+        复用 AstrBot PersonaManager 的会话人设解析（session 强制 → conversation persona → provider
+        默认，含 webchat 特殊分支），保证配文口吻与正常对话人格一致；解析失败返回空串，
+        回退通用助手口吻。
         """
         event = task.runtime.get("source_event")
         platform_name = ""
@@ -1241,12 +1269,12 @@ class Imago(Star):
             try:
                 platform_name = getter() or ""
             except Exception as exc:
-                logger.debug("[Imago] 取平台名失败 type=%s", type(exc).__name__)
+                log("debug", "[Imago] 取平台名失败 type=%s", type(exc).__name__)
                 platform_name = ""
         try:
             resolved_id, prompt = await self._session_persona(task.umo, platform_name)
         except Exception as exc:
-            logger.warning("[Imago] 配文人设解析失败 type=%s", type(exc).__name__)
+            logn("warning", "[Imago] 配文人设解析失败 type=%s", type(exc).__name__)
             return ""
         if not prompt:
             self._debug(
@@ -1273,20 +1301,31 @@ class Imago(Star):
         has_images: bool = True,
         media: str = "",
     ) -> str:
-        """配文 LLM 的 system prompt：人设口吻 + 按结果区分的图片说明。
-
-        普通绘图任务没有 task.persona_prompt，改从会话当前生效人设解析，保证
-        配文语气与正常对话人格一致。has_images=False（失败/超时，无图）时图片
-        说明改为禁止声称图片已准备好，避免与 user prompt 的失败结果矛盾。
-        cm_contexts=True（接入 ChatMemory 接管上下文）时追加 cm_ 标签规则说明：
-        独立 llm_generate 请求不经过 CM 的 hook，CM 不会向本请求注入通用规则，
-        必须自带轻量复述。
         """
-        persona_prompt = (task.persona_prompt or "").strip()
-        persona_source = "task" if persona_prompt else ""
+        配文 LLM 的 system prompt：人设口吻 + 按结果区分的图片说明。
+
+        普通绘图任务没有 task.persona_prompt，改从会话当前生效人设解析，
+        保证配文语气与正常对话人格一致。has_images=False（失败/超时，无图）
+        时图片说明改为禁止声称图片已准备好，避免与 user prompt 的失败结果矛盾。
+        cm_contexts=True（接入 ChatMemory 接管上下文）时追加 cm_ 标签规则说明：
+        独立 llm_generate 请求不经过 CM 的 hook，CM 不会向本请求注入通用规则，必须自带轻量复述。
+        """
+        # 配文口吻永远跟着「当前会话人设」：指定角色出镜时图是别人、话仍由本尊说，
+        # 否则群里会出现两个人在说话。会话人设取不到时才退回出镜角色的 prompt。
+        platform_name = ""
+        event = task.runtime.get("source_event")
+        getter = getattr(event, "get_platform_name", None)
+        if callable(getter):
+            try:
+                platform_name = getter() or ""
+            except Exception as exc:
+                log("debug", "[Imago] 取平台名失败 type=%s", type(exc).__name__)
+                platform_name = ""
+        speaker_id, persona_prompt = await self._session_persona(task.umo, platform_name)
+        persona_source = "session" if persona_prompt else ""
         if not persona_prompt:
-            persona_prompt = await self._session_persona_prompt(task)
-            persona_source = "session" if persona_prompt else "none"
+            persona_prompt = (task.persona_prompt or "").strip()
+            persona_source = "task" if persona_prompt else "none"
         self._debug(
             "%s task=%s 配文system 人设来源=%s persona_len=%d cm_contexts=%s has_images=%s",
             self._log_prefix(task.runtime.get("source_event")),
@@ -1297,6 +1336,7 @@ class Imago(Star):
             has_images,
         )
         base = caption_system_text(persona_prompt, has_images, media)
+        base += caption_speaker_note(task.persona_id, speaker_id)
         if cm_contexts:
             # 上下文里会出现 ChatMemory 注入的结构化元数据标签：只提示模型
             # 它们是语境元数据、不是对话内容，避免把标签当成人设或用户发言。
@@ -1326,17 +1366,18 @@ class Imago(Star):
         try:
             return await self.context.get_current_chat_provider_id(task.umo) or ""
         except Exception as exc:
-            logger.debug(
+            log("debug",
                 "[Imago] 取会话 chat provider 失败 task=%s type=%s",
                 task.id[:8], type(exc).__name__,
             )
             return ""
 
     async def _pregen_caption(self, task: DrawTask) -> str:
-        """图片生成期间并行预生成“成功版”通用配文；任何失败返回空串（回退固定文案）。
+        """
+        图片生成期间并行预生成「成功版」通用配文；任何失败返回空串（回退固定文案）。
 
-        预生成时结果未知，prompt 不提及张数/进度/成功与否；任务失败时该结果被
-        丢弃（_finish_task 会取消），失败通知仍走同步配文。
+        预生成时结果未知，prompt 不提及张数/进度/成功与否；
+        任务失败时该结果被丢弃（_finish_task 会取消），失败通知仍走同步配文。
         """
         provider_id = await self._caption_provider_id(task)
         if not provider_id:
@@ -1372,7 +1413,8 @@ class Imago(Star):
         self, task: DrawTask, generation_success: bool, image_count: int,
         animated: bool | None = None,
     ) -> str:
-        """按当前人设用会话 Chat Provider 生成简短结果配文；失败返回空串回退固定文案。
+        """
+        按当前人设用会话 Chat Provider 生成简短结果配文；失败返回空串回退固定文案。
 
         主动 LLM 请求不经过插件 on_llm_request 链（CM 接管等上下文插件不生效），
         因此只提供任务局部上下文：结果状态 + 用户原始画面要求（脱敏） + 人设口吻。
@@ -1424,7 +1466,7 @@ class Imago(Star):
                 timeout=timeout,
             )
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "%s task=%s 主动配文生成失败，回退固定文案 type=%s",
                 self._log_prefix(task.runtime.get("source_event")),
                 task.id[:8],
@@ -1504,7 +1546,7 @@ class Imago(Star):
             caption = ""
             pregen_task = task.runtime.get("caption_pregen_task")
             if generation_success and cfg.llm_caption_pregen and pregen_task is not None:
-                # 出图成功：优先用并行预生成的“成功版”配文（通常已就绪）；
+                # 出图成功：优先用并行预生成的「成功版」配文（通常已就绪）；
                 # 等待超时或失败则回退固定文案，不再二次同步生成。
                 remaining = cfg.generation_timeout - (time.monotonic() - task.created_at)
                 if remaining <= 20:
@@ -1561,7 +1603,7 @@ class Imago(Star):
         task.runtime[f"{delivery_prefix}_side_send_started"] = send_outcome.side_send_started
         task.runtime[f"{delivery_prefix}_side_send_error"] = send_outcome.side_send_error
         if not send_outcome.success:
-            logger.error(
+            log("error",
                 "%s task=%s generation_success=%s delivery=%s 主动发送失败 type=%s",
                 self._log_prefix(event),
                 task.id[:8],
@@ -1604,7 +1646,7 @@ class Imago(Star):
             marker = f"quota_refund:{error_type}"
             if marker not in task.errors:
                 task.errors.append(marker)
-            logger.error(
+            log("error",
                 "%s task=%s 绘图额度退回失败 amount=%d type=%s",
                 self._log_prefix(task.runtime.get("source_event")),
                 task.id[:8],
@@ -1616,7 +1658,7 @@ class Imago(Star):
         task.runtime["quota_refund_success"] = True
         task.runtime["quota_refunded_amount"] = refund_amount
         task.runtime["quota_refund_error"] = ""
-        logger.info(
+        log("info",
             "%s task=%s 绘图额度已退回 amount=%d state=%s",
             self._log_prefix(task.runtime.get("source_event")),
             task.id[:8],
@@ -1636,9 +1678,9 @@ class Imago(Star):
             try:
                 await pregen_task
             except asyncio.CancelledError:
-                logger.debug("[Imago] 预生成配文任务已取消 task=%s", task.id[:8])
+                log("debug", "[Imago] 预生成配文任务已取消 task=%s", task.id[:8])
             except Exception as exc:  # 预生成失败不影响主流程，但必须留痕
-                logger.debug(
+                log("debug",
                     "[Imago] 预生成配文任务失败 task=%s type=%s",
                     task.id[:8], type(exc).__name__,
                 )
@@ -1649,7 +1691,7 @@ class Imago(Star):
         usable = max(0, int(task.runtime.get("usable_output_count", 0) or 0))
         attempts = ",".join(task.runtime.get("attempt_errors", [])[-8:]) or "-"
         if task.state in (TaskState.FAILED, TaskState.TIMED_OUT, TaskState.DELIVERY_FAILED):
-            logger.error(
+            log("error",
                 "%s task=%s 终态 %s 耗时=%ds usable=%d errors=%s attempts=%s",
                 prefix,
                 task.id[:8],
@@ -1660,7 +1702,7 @@ class Imago(Star):
                 attempts,
             )
         elif task.state == TaskState.NO_OUTPUT:
-            logger.warning(
+            log("warning",
                 "%s task=%s 终态 %s 耗时=%ds attempts=%s",
                 prefix, task.id[:8], task.state.value, elapsed, attempts,
             )
@@ -1669,7 +1711,7 @@ class Imago(Star):
                 task.runtime.get("image_delivery_success", False)
                 or task.runtime.get("notification_delivery_success", False)
             )
-            logger.info(
+            log("info",
                 "%s task=%s 终态 %s 耗时=%ds usable=%d delivery_ok=%s",
                 prefix, task.id[:8], task.state.value, elapsed, usable, delivery_ok,
             )
@@ -1810,6 +1852,7 @@ class Imago(Star):
             "- /imago draw <画面描述>  普通绘图或参考图改图",
             "- /画 <画面描述>  普通绘图快捷入口",
             "- /imago photo <画面要求>  让当前人设出镜",
+            "- /imago photo <角色名> <画面要求>  指定角色出镜（/拍照 不支持该写法）",
             "- /拍照 <画面要求>  人设出镜快捷入口",
             "",
             "[任务与额度]",
@@ -1845,7 +1888,7 @@ class Imago(Star):
             image_path = await self.text_to_image(md_text, return_url=False)
             yield event.image_result(image_path)
         except Exception as exc:
-            logger.warning(
+            logn("warning",
                 "%s 帮助菜单 T2I 失败，回退纯文本 type=%s",
                 self._log_prefix(event),
                 type(exc).__name__,
@@ -1872,12 +1915,32 @@ class Imago(Star):
 
     @imago_group.command("photo")
     async def photo_command(self, event: AstrMessageEvent, action: GreedyStr):
+        """`/imago photo <描述>` 用当前会话人设；`/imago photo <角色名> <描述>` 指定角色。"""
         try:
-            resolved_persona = await self._resolve_persona(event)
-            await self._submit(event, action, persona=True, resolved_persona=resolved_persona)
-            yield event.plain_result(PENDING_PHOTO.format(persona=resolved_persona[0]))
+            persona_id, prompt, description = await self._parse_photo_target(action, event)
+            await self._submit(
+                event, description, persona=True, resolved_persona=(persona_id, prompt),
+            )
+            yield event.plain_result(PENDING_PHOTO.format(persona=persona_id))
         except Exception as exc:
             yield event.plain_result(f"无法创建任务：{self._safe_creation_error(exc)}")
+
+    async def _parse_photo_target(self, action: str, event) -> tuple[str, str, str]:
+        """
+        把 `/imago photo [角色名] 描述` 拆成 `(persona_id, prompt, 描述)`。
+
+        首词与已知角色名**完全匹配**、且后面还有描述时才当角色名（与合照客串同一套全匹配规则）；
+        否则整串都是描述，沿用当前会话人设。
+
+        不做模糊替换：描述恰好以角色名开头时宁可当描述，也不要悄悄换成另一个角色出镜。
+        """
+        text = str(action or "").strip()
+        picked = split_photo_target(text, await self.list_character_ids())
+        if picked:
+            name, description = picked
+            return name, await self.get_persona_prompt(name), description
+        persona_id, prompt = await self._resolve_persona(event)
+        return persona_id, prompt, text
 
     @filter.command("画")
     async def draw_shortcut(self, event: AstrMessageEvent, prompt: GreedyStr):
@@ -1885,7 +1948,18 @@ class Imago(Star):
 
     @filter.command("拍照")
     async def photo_shortcut(self, event: AstrMessageEvent, action: GreedyStr):
-        async for result in self.photo_command(event, action): yield result
+        """
+        中文快捷指令：固定用当前会话人设，**不**解析角色名。
+
+        指定角色走 `/imago photo <角色名> <画面要求>`；这里保持单一用法，
+        用户打「拍照 角色甲 在海边」时整句都是画面描述。
+        """
+        try:
+            persona_id, prompt = await self._resolve_persona(event)
+            await self._submit(event, action, persona=True, resolved_persona=(persona_id, prompt))
+            yield event.plain_result(PENDING_PHOTO.format(persona=persona_id))
+        except Exception as exc:
+            yield event.plain_result(f"无法创建任务：{self._safe_creation_error(exc)}")
 
     async def _upload_references(self, event: AstrMessageEvent, persona_id: str) -> int:
         """把本条消息（或引用消息）里的图片存进指定角色，返回张数。"""
@@ -1930,7 +2004,7 @@ class Imago(Star):
                 try:
                     save_fn()
                 except Exception:
-                    logger.warning(
+                    log("warning",
                         "[Imago] 节点 %s 启停已应用，但落盘失败（仅本次运行生效）", provider_id)
             state = "启用" if enabled else "停用"
             return f"已{state}节点 {provider_id}；配置保留，随时可切回。"
@@ -1962,32 +2036,44 @@ class Imago(Star):
     @filter.llm_tool(name="generate_image")
     async def generate_image(self, event: AstrMessageEvent, prompt: str, count: int = 1, aspect_ratio: str = "", size: str = "", extra_params: str = "", style: str = ""):
         """
-        当用户当前消息明确提出新生成、绘制、改图或重绘一张图片，且当前会话 Persona 本人不需要出现在画面中时，必须调用本工具。
-        不要只用文字描述成图、假装已经画好，或在未成功创建任务时声称稍后会发图。历史中已经创建过、正在处理的画面绝对不要重复调用本工具：同一条用户消息里重复调用会被忽略，用户另发消息重复提交仍会再次扣费并生成重复图片，工具只负责创建任务，图片会由插件后台完成后另行发送。
+        当用户当前消息明确提出新生成、绘制、改图或重绘一张图片，
+        且当前会话 Persona 本人不需要出现在画面中时，必须调用本工具。不要只用文字描述成图、
+        假装已经画好，或在未成功创建任务时声称稍后会发图。历史中已经创建过、
+        正在处理的画面绝对不要重复调用本工具：同一条用户消息里重复调用会被忽略，
+        用户另发消息重复提交仍会再次扣费并生成重复图片，工具只负责创建任务，
+        图片会由插件后台完成后另行发送。
 
         适用于场景、物品、海报/报纸/截图这类载体画面、非当前会话 Persona 角色或其他普通图片。
-        当前会话 Persona 本人需要出镜时应改用 generate_persona_image。
-        用户只是讨论、评价或询问已有图片时不要调用。
-        用户当前消息、引用消息及消息正文中可访问的 HTTP/HTTPS 图片会自动作为本轮参考图；
-        插件会等待这些图片完成本地化后再请求图片节点。本轮存在参考图时，prompt 必须明确
-        写出与参考图的关系（例如“基于参考图，保持主体不变，改为动漫风格”），不得只写
-        全新的画面描述。工具只创建后台任务，不等待生成完成。
-        不得承诺完成百分比、排队名次或准确完成时间。
+        当前会话 Persona 本人需要出镜时应改用 generate_persona_image。用户只是讨论、
+        评价或询问已有图片时不要调用。用户当前消息、
+        引用消息及消息正文中可访问的 HTTP/HTTPS 图片会自动作为本轮参考图；
+        插件会等待这些图片完成本地化后再请求图片节点。本轮存在参考图时，
+        prompt 必须明确写出与参考图的关系（例如「基于参考图，保持主体不变，改为动漫风格」），
+        不得只写全新的画面描述。工具只创建后台任务，不等待生成完成。不得承诺完成百分比、
+        排队名次或准确完成时间。
 
         Args:
-            prompt(string): 完整、可直接交给图片模型的画面提示词，用户明确要求的风格、媒介、画面文字都照原样写进来。
+            prompt(string): 完整、可直接交给图片模型的画面提示词，用户明确要求的风格、媒介、
+                画面文字都照原样写进来。
             count(int): 生成数量，范围 1-4。
             aspect_ratio(string): 可选宽高比，如 1:1、16:9。
-            size(string): 可选尺寸；用户明确要求时才填，可填像素尺寸（1024x1024）或比例（1:1、3:4、16:9），插件原样透传、不做换算，拿不准就留空（不发送 size 字段，交图片模型自选）。
+            size(string): 可选尺寸；用户明确要求时才填，可填像素尺寸（1024x1024）或比例
+                （1:1、3:4、16:9），插件原样透传、不做换算；拿不准就留空（不发送 size
+                字段，交图片模型自选）。
             extra_params(string): 只能填写用户明确提供的 --key value 参数；用户没有指定时留空。
-            style(string): 仅在能明显判断成图由什么材质构成时填写：realistic(真人实拍)、real3d(照片级三维渲染：产品商品/静物/手办潮玩/模型/数字人等)、cg3d(风格化三维渲染：三维动画、游戏 CG)、illustration(手绘插画)、pixel(像素阵列)、logo(LOGO 设计：扁平矢量标志/标识)；无法明显判断时传 auto 或留空，不要猜。学派（日系/美漫/厚涂/水墨）、题材（赛博朋克/国风等）、效果（朦胧/胶片/黑白等）、形态（商品展示/分镜/贴纸，以及聊天记录/报纸/海报这类载体画面）不要塞进本参数，直接写进 prompt。
+            style(string): 仅在能明显判断成图材质时填写：realistic(真人实拍)、
+                real3d(照片级三维渲染：商品/静物/手办潮玩/模型)、
+                cg3d(风格化三维渲染：三维动画、游戏 CG)、illustration(手绘插画)、
+                pixel(像素阵列)、logo(扁平矢量标志/标识)；判断不出时传 auto 或留空，
+                不要猜。学派/题材/效果/形态（如日系、赛博朋克、胶片、海报）写进 prompt，
+                不塞本参数。
         """
         try:
             await self._submit(event, prompt, count=count, aspect_ratio=aspect_ratio, size=size, extra_params=extra_params, style=style, plain_draw_tool=True)
             return ("后台绘图任务已创建并在处理中，图片完成后插件会另行发送，"
                     "你无需等待结果。同一条用户消息只会创建一个绘图任务：再次调用本工具"
                     "会被直接忽略（不会重复生成或扣费）。"
-                    "请立即以当前 Persona 的语气简短回复用户，自然表达“收到灵感，正在绘制，请稍等一下”，"
+                    "请立即以当前 Persona 的语气简短回复用户，自然表达「收到灵感，正在绘制，请稍等一下」，"
                     "不要声称已经画好，也不要在本轮继续调用该工具。")
         except DuplicateRequest:
             return ("本条用户消息已经创建过绘图任务，本次重复调用已被忽略（未重复生成、未重复扣费）。"
@@ -1999,14 +2085,15 @@ class Imago(Star):
     @filter.llm_tool(name="list_local_persona")
     async def list_local_persona(self, event: AstrMessageEvent, query: str = "", limit: int = 5):
         """
-        查询本地已保存的 Persona（人设）清单。用户要求当前 Persona 与其他角色同框
-        （合照、合影、多人、和 XX 一起拍）之前，必须先用本工具确认角色名，再填进
-        generate_persona_image 的 companions。
-        只反映本地已存在的 Persona 与素材：查到的名字才能用，查不到就是本地没有。
-        结果里会标注该角色是否已有参考图与外观摘要，仅供你判断像不像，不需要转述给用户。
+        查询本地已保存的 Persona（人设）清单。用户要求当前 Persona 与其他角色同框（合照、合影、
+        多人、和 XX 一起拍）之前，必须先用本工具确认角色名，
+        再填进 generate_persona_image 的 companions。只反映本地已存在的 Persona 与素材：
+        查到的名字才能用，查不到就是本地没有。结果里会标注该角色是否已有参考图与外观摘要，
+        仅供你判断像不像，不需要转述给用户。
 
         Args:
-            query(string): 可选角色名或关键词，支持部分匹配（如「演示角色乙」能匹配「示例系列——演示角色乙」）；留空列出全部。
+            query(string): 可选角色名或关键词，支持部分匹配（如「演示角色乙」能匹配
+                「示例系列——演示角色乙」）；留空列出全部。
             limit(int): 最多返回几条，默认 5，范围 1-20。
         """
         try:
@@ -2057,33 +2144,51 @@ class Imago(Star):
         companions: str = "",
     ):
         """
-        当用户当前消息明确提出让当前会话 Persona 自拍、拍照、发一张本人照片、以图片展示动作或场景、合影，或以其他方式本人出镜时，必须调用本工具。
-        不要只用文字扮演拍照、假装已经拍好，或在未成功创建任务时声称稍后会发照片。历史中已经创建过、正在处理的画面绝对不要重复调用本工具：同一条用户消息里重复调用会被忽略，用户另发消息重复提交仍会再次扣费并生成重复图片，工具只负责创建任务，图片会由插件后台完成后另行发送。
+        当用户当前消息明确提出让当前会话 Persona 自拍、拍照、发一张本人照片、以图片展示动作或场景、
+        合影，或以其他方式本人出镜时，必须调用本工具。不要只用文字扮演拍照、假装已经拍好，
+        或在未成功创建任务时声称稍后会发照片。历史中已经创建过、
+        正在处理的画面绝对不要重复调用本工具：同一条用户消息里重复调用会被忽略，
+        用户另发消息重复提交仍会再次扣费并生成重复图片，工具只负责创建任务，
+        图片会由插件后台完成后另行发送。
 
         适用于自拍、他拍、第三人称场景照、全身照、特写、合影或其他需要当前 Persona 出镜的画面。
         当前会话 Persona 本人不需要出镜的普通绘图应改用 generate_image。
-        用户要求与其他角色同框（合照、合影、多人、和某某一起）时：先调用
-        list_local_persona 确认角色名，再把**完全一致**的名字填进 companions（逗号分隔，
-        数量上限由插件配置决定，默认 2 个）。companions 只接受与本地 Persona 完全相同的
-        名字，不做模糊替换；名字不对会直接报错并给出最接近的候选，不会退化成单人出镜。
-        用户只是讨论、评价或询问已有照片时不要调用。
-        不要在 action 中重复 Persona 的稳定外貌；插件会自动加入外观摘要和 Persona 固定参考图。
-        用户当前消息、引用消息及消息正文中可访问的 HTTP/HTTPS 图片也会自动加入本轮参考图；
-        插件会等待这些图片完成本地化后再请求图片节点。本轮存在参考图时，action 必须明确
-        写出与参考图的关系（例如“基于参考图，保持主体不变，改为动漫风格”），不得只写
-        全新的画面描述。工具只创建后台任务，不等待生成完成。
-        不得承诺完成百分比、排队名次或准确完成时间。
+        用户要求与其他角色同框（合照、合影、多人、和某某一起）时：
+        先调用 list_local_persona 确认角色名，再把**完全一致**的名字填进 companions（逗号分隔，
+        数量上限由插件配置决定，默认 2 个）。companions 只接受与本地 Persona 完全相同的名字，
+        不做模糊替换；名字不对会直接报错并给出最接近的候选，不会退化成单人出镜。用户只是讨论、
+        评价或询问已有照片时不要调用。不要在 action 中重复 Persona 的稳定外貌；
+        插件会自动加入外观摘要和 Persona 固定参考图。用户当前消息、
+        引用消息及消息正文中可访问的 HTTP/HTTPS 图片也会自动加入本轮参考图；
+        插件会等待这些图片完成本地化后再请求图片节点。本轮存在参考图时，
+        action 必须明确写出与参考图的关系（例如「基于参考图，保持主体不变，改为动漫风格」），
+        不得只写全新的画面描述。工具只创建后台任务，不等待生成完成。不得承诺完成百分比、
+        排队名次或准确完成时间。
 
         Args:
             action(string): 本轮动态画面需求：动作、场景、临时服饰、视角、构图、镜头和光线。
+                如果能从上下文里知道当前时间、天气、季节/节令、所在场所或日程状态，
+                建议一并写进画面（如「深夜」「清晨薄雾」「雨夜潮湿的玻璃」「梅雨季闷热」
+                「冬夜室内的暖光」），照片会更贴合当下的情境；用户本轮没有要求改变时间或
+                天气时，按已知情况写即可，不必默认成晴朗白天；上下文里没有这类信息时
+                不用编造，也不必为此向用户追问。
             count(int): 生成数量，范围 1-4。
             aspect_ratio(string): 可选宽高比，如 1:1、16:9。
-            size(string): 可选尺寸；用户明确要求时才填，可填像素尺寸（1024x1024）或比例（1:1、3:4、16:9），插件原样透传、不做换算，拿不准就留空（不发送 size 字段，交图片模型自选）。
+            size(string): 可选尺寸；用户明确要求时才填，可填像素尺寸（1024x1024）或比例
+                （1:1、3:4、16:9），插件原样透传、不做换算；拿不准就留空（不发送 size
+                字段，交图片模型自选）。
             extra_params(string): 只能填写用户明确提供的 --key value 参数；用户没有指定时留空。
-            camera(string): 可选。仅当用户本轮明确要求自拍、特写或指定机位/视角时填写（如“自拍”“怼脸”“俯拍 45 度”）；留空表示用户未指定视角，插件默认采用自然第三方视角（他拍观感）。非空时会以 Camera request 明确标记并入 action。
-            style(string): 仅在能明显判断成图由什么材质构成时填写：realistic(真人实拍)、real3d(照片级三维渲染：产品商品/静物/手办潮玩/模型/数字人等)、cg3d(风格化三维渲染：三维动画、游戏 CG)、illustration(手绘插画)、pixel(像素阵列)、logo(LOGO 设计：扁平矢量标志/标识)；无法明显判断时传 auto 或留空，不要猜。学派（日系/美漫/厚涂/水墨）、题材（赛博朋克/国风等）、效果（朦胧/胶片/黑白等）、形态（商品展示/分镜/贴纸，以及聊天记录/报纸/海报这类载体画面）不要塞进本参数，直接写进 prompt。
-            companions(string): 可选。与当前 Persona 同框的其他角色名，逗号分隔，必须与 list_local_persona
-                返回的名字完全一致；单人出镜留空。
+            camera(string): 可选。仅当用户本轮明确要求自拍、特写或指定机位/视角时填写
+                （如「自拍」「怼脸」「俯拍 45 度」）；留空表示未指定视角，默认采用自然
+                第三方视角（他拍观感）。非空时会以 Camera request 明确标记并入 action。
+            style(string): 仅在能明显判断成图材质时填写：realistic(真人实拍)、
+                real3d(照片级三维渲染：商品/静物/手办潮玩/模型)、
+                cg3d(风格化三维渲染：三维动画、游戏 CG)、illustration(手绘插画)、
+                pixel(像素阵列)、logo(扁平矢量标志/标识)；判断不出时传 auto 或留空，
+                不要猜。学派/题材/效果/形态（如日系、赛博朋克、胶片、海报）写进 prompt，
+                不塞本参数。
+            companions(string): 可选。与当前 Persona 同框的其他角色名，逗号分隔，必须与
+                list_local_persona 返回的名字完全一致；单人出镜留空。
         """
         action = merge_camera_request(action, camera)
         companion_names = tuple(
@@ -2099,7 +2204,7 @@ class Imago(Star):
             return ("后台 Persona 图片任务已创建并在处理中，图片完成后插件会另行发送，"
                     "你无需等待结果。同一条用户消息只会创建一个绘图任务：再次调用本工具"
                     "会被直接忽略（不会重复生成或扣费）。"
-                    "请立即以当前 Persona 的语气简短回复用户，自然表达“正在拍摄，请稍后……”，"
+                    "请立即以当前 Persona 的语气简短回复用户，自然表达「正在拍摄，请稍后……」，"
                     "不要声称已经拍好，也不要在本轮继续调用该工具。")
         except DuplicateRequest:
             return ("本条用户消息已经创建过 Persona 图片任务，本次重复调用已被忽略（未重复生成、未重复扣费）。"

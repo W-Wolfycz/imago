@@ -1,19 +1,15 @@
-"""单次请求内的重复调用防护（纯逻辑，便于单测）。
+"""
+单次请求内的重复调用防护（纯逻辑，便于单测）。
 
-主 LLM 在同一个 agent 轮次里可能对同一画面连续调用两次绘图工具（工具返回后
-没有按指令停止），造成重复生成与重复扣费。这里以「触发消息 ID」为主键判定：
-同一条用户消息只允许创建一个绘图任务，措辞被改写也一律拦掉；用户新发一条
-消息（ID 不同）则允许重新生成。触发消息 ID 不可用时退化为「同内容 + 时间窗」。
+主 LLM 在同一个 agent 轮次里可能对同一画面连续调用两次绘图工具（工具返回后没有按指令停止），
+造成重复生成与重复扣费。这里以「触发消息 ID」为主键判定：同一条用户消息只允许创建一个绘图任务，
+措辞被改写也一律拦掉；用户新发一条消息（ID 不同）则允许重新生成。
+触发消息 ID 不可用时退化为「同内容 + 时间窗」。
 """
 
 from __future__ import annotations
 
-try:
-    from astrbot.api import logger
-except ImportError:  # 纯逻辑测试环境
-    import logging
-
-    logger = logging.getLogger(__name__)
+from ..log_throttle import log
 
 
 import hashlib
@@ -37,10 +33,11 @@ def is_duplicate_request(
     now: float,
     window: float = DEDUPE_WINDOW_SECONDS,
 ) -> bool:
-    """是否已有同一条触发消息创建的任务（或缺少消息 ID 时的同内容任务）。
+    """
+    是否已有同一条触发消息创建的任务（或缺少消息 ID 时的同内容任务）。
 
-    records 每项含 dedupe_key / trigger_message_id / created_at，可带 pending
-    （任务是否仍在处理中）：
+    records 每项含 dedupe_key / trigger_message_id / created_at，
+    可带 pending（任务是否仍在处理中）：
     - 双方都有触发消息 ID：只比较 ID，相同即判重复（与措辞无关）；
     - 任一侧缺 ID：退化为「同内容指纹 +（仍在处理中，或结束时间在退化窗口内）」。
       在途任务不受窗口长度限制——出图可能远超窗口，仍在跑就是重复。
@@ -59,7 +56,7 @@ def is_duplicate_request(
             created = float(record.get("created_at") or 0.0)
         except (TypeError, ValueError):
             # 时间戳损坏会被当成"很久以前"，可能让判重失效
-            logger.debug("[Imago] 判重记录的时间戳无法解析，按 0 处理")
+            log("debug", "[Imago] 判重记录的时间戳无法解析，按 0 处理")
             created = 0.0
         if now - created <= window:
             return True

@@ -1,16 +1,15 @@
-try:
-    from astrbot.api import logger
-except ImportError:  # 纯逻辑测试环境
-    import logging
-
-    logger = logging.getLogger(__name__)
-
-"""ChatMemory takeover contexts 只读适配（模式参考 time_awareness）。
+"""
+ChatMemory takeover contexts 只读适配（模式参考 time_awareness）。
 
 只通过 ``context.get_registered_star`` 使用 ChatMemory 的公开实例 API，不直接导入
 对方插件模块。插件未安装、未激活、没有当前 conversation 或查询失败时均返回空列表；
 ChatMemory 接管未启用时 ``build_takeover_contexts`` 返回 None，同样按空处理。
 """
+
+from __future__ import annotations
+
+from ..log_throttle import log
+
 
 from dataclasses import dataclass
 from typing import Any
@@ -41,7 +40,7 @@ def _resolve_chat_memory(context: Any):
                 return candidate
     except Exception as exc:
         # 跨插件取实例失败：本轮不带 CM 上下文，出图本身不受影响
-        logger.debug("[Imago] 查找 chat_memory 插件失败 type=%s", type(exc).__name__)
+        log("debug", "[Imago] 查找 chat_memory 插件失败 type=%s", type(exc).__name__)
         return None
     return None
 
@@ -53,10 +52,11 @@ async def load_chat_memory_context_state(
     persona_id: str = "",
     user_id: str = "",
 ) -> ChatMemoryContextState:
-    """读取与 ChatMemory 当前接管配置完全一致的 LLM ``contexts``。
+    """
+    读取与 ChatMemory 当前接管配置完全一致的 LLM ``contexts``。
 
-    persona_id / user_id 始终传给 ChatMemory，由它自己应用 persona、cross_session、
-    full_group、状态、内容白名单、前缀和预算等接管配置；查询失败降级为空历史。
+    persona_id / user_id 始终传给 ChatMemory，由它自己应用 persona、cross_session、full_group、
+    状态、内容白名单、前缀和预算等接管配置；查询失败降级为空历史。
     """
     chat_memory = _resolve_chat_memory(context)
     if chat_memory is None:
@@ -74,7 +74,7 @@ async def load_chat_memory_context_state(
         )
     except Exception as exc:
         # 取上下文失败：按「没有可用上下文」继续，但要能查到是哪一类失败
-        logger.debug(
+        log("debug",
             "[Imago] 读取 chat_memory 上下文失败 type=%s reason=%s",
             type(exc).__name__, str(exc)[:200],
         )

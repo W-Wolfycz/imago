@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-try:
-    from astrbot.api import logger
-except ImportError:  # 纯逻辑测试环境
-    import logging
-
-    logger = logging.getLogger(__name__)
+from ..log_throttle import logn
 
 
 DEFAULT_OPTIMIZER_SYSTEM = """将本轮画面需求整理为准确、具体、可直接交给图片模型的提示词。保留用户明确指定的主体、数量、画面文字、动作、场景、服饰、视角、构图和风格，不得补写会改变用户意图的关键设定。"""
@@ -172,12 +167,29 @@ def reference_caption_user_prompt(scene_request: str) -> str:
     )
 
 
-def caption_system_text(persona_prompt: str, has_images: bool, media: str = "") -> str:
-    """配文 system prompt 正文：人设口吻 + 按结果区分图片说明。
+def caption_speaker_note(subject_id: str, speaker_id: str) -> str:
+    """
+    配文里「画面中的人不是说话人」时的补充说明；同一个人时返回空串。
 
-    has_images=True（成功/部分成功）：说明图片会拼接在配文之后。
-    has_images=False（失败/超时，无图）：明确禁止声称图片已准备好，
-    否则与 user prompt 的失败结果矛盾，模型会被带偏输出成功口吻。
+    指定角色出镜（`/imago photo 角色甲 ...`）时，图是角色甲、话是当前会话人设说的。不加这句，
+    模型容易用出镜角色的口吻写配文，群里就出现了两个人在说话。
+    """
+    subject = str(subject_id or "").strip()
+    speaker = str(speaker_id or "").strip()
+    if not subject or not speaker or subject == speaker:
+        return ""
+    return (
+        f"\n\n本轮画面里出镜的是「{subject}」，不是你本人。"
+        "配文仍用你自己的口吻；可以自然提到画面里的人，但不要以对方的口吻说话。"
+    )
+
+
+def caption_system_text(persona_prompt: str, has_images: bool, media: str = "") -> str:
+    """
+    配文 system prompt 正文：人设口吻 + 按结果区分图片说明。
+
+    has_images=True（成功/部分成功）：说明图片会拼接在配文之后。has_images=False（失败/超时，
+    无图）：明确禁止声称图片已准备好，否则与 user prompt 的失败结果矛盾，模型会被带偏输出成功口吻。
     ``media`` 只在结果已知时传入（"animated" / "still"）；预生成阶段留空。
     """
     if has_images:
@@ -230,10 +242,11 @@ APPEARANCE_TERMS = (
 )
 
 def clip_notice(text: str, limit: int) -> str:
-    """截断提示文案；真被截断时补省略号，让"还有内容"这件事可见。
+    """
+    截断提示文案；真被截断时补省略号，让"还有内容"这件事可见。
 
-    只用于展示层（错误提示把模型原话带一段给人看）。持久化数据一律不这样切——
-    存进库的内容截断就是数据损坏，必须按语义边界收束并显式标记。
+    只用于展示层（错误提示把模型原话带一段给人看）。
+    持久化数据一律不这样切——存进库的内容截断就是数据损坏，必须按语义边界收束并显式标记。
     """
     value = str(text or "").strip()
     return value if len(value) <= limit else value[:limit] + "…"
@@ -250,10 +263,11 @@ def provider_supports_image(provider_config) -> bool | None:
 
 
 def usable_summary(text: str, *, min_chars: int = 12) -> bool:
-    """生成出来的摘要是否可用：太短或明显是拒答，都不能落到缓存里。
+    """
+    生成出来的摘要是否可用：太短或明显是拒答，都不能落到缓存里。
 
-    存进去的后果是：这个角色此后一直用一句"没有可用的外观资料"出图，而页面把它标成
-    「自动摘要」，看起来像是正常的——比生成失败难查得多。
+    存进去的后果是：这个角色此后一直用一句"没有可用的外观资料"出图，而页面把它标成「自动摘要」，
+    看起来像是正常的——比生成失败难查得多。
     """
     value = str(text or "").strip()
     if len(value) < min_chars:
@@ -268,7 +282,7 @@ def usable_summary(text: str, *, min_chars: int = 12) -> bool:
 
 
 # 最终 Persona 图片 prompt 的低优先级风格后缀。
-# 仅对非 none/default 风格生效；措辞明确“与用户明确要求冲突时以用户为准”，
+# 仅对非 none/default 风格生效；措辞明确「与用户明确要求冲突时以用户为准」，
 # 因此即使副脑关闭（提示词未被副脑改写稀释）也会落入最终 prompt。
 STYLE_PROMPT_SUFFIX = {
     "realistic": (
@@ -315,7 +329,7 @@ STYLE_PROMPT_SUFFIX = {
 }
 
 # Persona 默认视角：自然第三方视角（他拍观感）。低优先级，仅当用户未指定视角时生效；
-# 措辞明确“若用户明确指定视角/机位/自拍则以用户为准”。
+# 措辞明确「若用户明确指定视角/机位/自拍则以用户为准」。
 DEFAULT_CAMERA_SUFFIX = (
     "Default framing (low-priority, apply only when the user did not specify a viewpoint): natural "
     "third-person candid look, as if photographed by someone who is not in the frame — eye-level or a "
@@ -325,7 +339,7 @@ DEFAULT_CAMERA_SUFFIX = (
 
 # 显式参考图（消息附图/引用图/正文 URL）存在时追加到最终 prompt 末尾的
 # 低优先级关系声明：LLM 触发的 prompt 是模型重写的全新画面描述，可能丢掉
-# “基于参考图修改”的语义，导致图片模型忽略参考图；该声明把参考图重新锚定
+# 「基于参考图修改」的语义，导致图片模型忽略参考图；该声明把参考图重新锚定
 # 为源素材并要求保持主体一致，用户明确要求变更时以用户为准。
 REFERENCE_RELATION_SUFFIX = (
     "Reference image(s) attached: treat them as the source material of this request. "
@@ -341,15 +355,16 @@ REFERENCE_SUFFIX_MARKER = "attached image(s)"
 def reference_relation_suffix(
     explicit_count: int, persona_count: int, groups=(),
 ) -> str:
-    """参考图关系声明：说清每张图是「用户指定参考」还是「某角色的身份参考」。
+    """
+    参考图关系声明：说清每张图是「用户指定参考」还是「某角色的身份参考」。
 
     只有人设固定图（explicit_count == 0）时必须单独成句：这时没有任何用户参考图，
-    若仍写「前 1 张是用户参考」，数量与角色都对不上，模型容易把参考图当成本轮
-    画面源、沿用其背景与构图。因此该分支只声明身份参考，并要求按文字重新排场景。
+    若仍写「前 1 张是用户参考」，数量与角色都对不上，模型容易把参考图当成本轮画面源、
+    沿用其背景与构图。因此该分支只声明身份参考，并要求按文字重新排场景。
 
-    发送顺序为 [显式参考图..., 人设固定图...]：明确告诉图片模型前 N 张是用户
-    指定的参考（照它做姿势/服装/风格/构图），其余只是人设身份参考，避免模型
-    在图片较多时默认跟随数量占优的人设图。
+    发送顺序为 [显式参考图..., 人设固定图...]：
+    明确告诉图片模型前 N 张是用户指定的参考（照它做姿势/服装/风格/构图），其余只是人设身份参考，
+    避免模型在图片较多时默认跟随数量占优的人设图。
 
     ``groups``（``((角色名, 张数), ...)``）只在多人合照时传：逐角色点名张数，
     否则模型会把多个角色的参考图混成一个人。
@@ -392,10 +407,11 @@ CAMERA_REQUEST_MARKER = "Camera request"
 
 
 def _carrier_clause(locked: bool) -> str:
-    """载体类画面的统一提示（两个副脑分支共用，按基准是否锁定换尾句）。
+    """
+    载体类画面的统一提示（两个副脑分支共用，按基准是否锁定换尾句）。
 
-    载体回答"图是什么东西"，与"由什么造出来"不同轴，所以不占基准位；但基准被
-    配置锁定时不得因为用户提了载体就改换基准——尾句据此分叉，避免与锁定条款打架。
+    载体回答"图是什么东西"，与"由什么造出来"不同轴，所以不占基准位；
+    但基准被配置锁定时不得因为用户提了载体就改换基准——尾句据此分叉，避免与锁定条款打架。
     """
     tail = ("本轮成像基准已固定，照它画即可。" if locked
             else "载体类需求本身不提供基准线索，按用户措辞把载体质感写清楚即可。")
@@ -423,7 +439,8 @@ def _table_basis_text(key: str) -> str:
 
 
 def auto_style_section() -> str:
-    """auto 的基准选择块：列出全部成像基准 + 一个"通用（不指定基准）"兜底项。
+    """
+    auto 的基准选择块：列出全部成像基准 + 一个"通用（不指定基准）"兜底项。
 
     不写死条目数量：基准项由 STYLE_AUTO_CATALOG 决定，新增基准时提示词自动跟上；
     兜底项由 AUTO_NEUTRAL_ENTRY 生成，含义是"这轮不套用任何基准特征"。
@@ -447,20 +464,21 @@ def auto_style_section() -> str:
 
 
 def style_is_locked(style: str) -> bool:
-    """该配置值是否是"已配置的成像基准"（裁决后锁定，副脑不得改换）。
+    """
+    该配置值是否是"已配置的成像基准"（裁决后锁定，副脑不得改换）。
 
-    `none(无)` 不注入任何基准块、`default(通用)` 只是通用画面口径（降级后缀同样
-    不给它注入，见 STYLE_PROMPT_SUFFIX），两者都不算"配置了基准"——用户当轮明确
-    要求的风格仍然生效。
+    `none(无)` 不注入任何基准块、`default(通用)` 只是通用画面口径（降级后缀同样不给它注入，
+    见 STYLE_PROMPT_SUFFIX），两者都不算"配置了基准"——用户当轮明确要求的风格仍然生效。
     """
     return style in FIXED_STYLE_PRESETS
 
 
 def optimizer_style_block(style: str) -> str:
-    """基准块：none 不注入；auto 注入基准选择表；具体基准锁定后交给副脑执行。
+    """
+    基准块：none 不注入；auto 注入基准选择表；具体基准锁定后交给副脑执行。
 
-    锁定的只是**成像基准（成图由什么材质构成）**：学派、题材、光影氛围、效果、形态都要
-    在基准之上按用户措辞补写——否则配置真人实拍时用户说一句"电影感"就会被丢掉。
+    锁定的只是**成像基准（成图由什么材质构成）**：学派、题材、光影氛围、效果、
+    形态都要在基准之上按用户措辞补写——否则配置真人实拍时用户说一句"电影感"就会被丢掉。
     """
     if style == "none":
         return ""
@@ -471,7 +489,7 @@ def optimizer_style_block(style: str) -> str:
     label = BASIS_LABELS.get(style)
     if label is None:
         # 未收录的值意味着基准锁定失效、实际走通用口径；日志留痕，别只靠测试守
-        logger.warning("[Imago] 未收录的成像基准 %r，回落通用口径", style)
+        logn("warning", "[Imago] 未收录的成像基准 %r，回落通用口径", style)
         return f"\n\n风格预设：{STYLE_GUIDANCE['default']}"
     return (
         f"\n\n本轮成像基准已固定为「{label}」，不得按用户措辞改换；"
@@ -481,11 +499,12 @@ def optimizer_style_block(style: str) -> str:
 
 
 def optimizer_system(base: str, style: str, *, persona: bool = False) -> str:
-    """副脑 system prompt：整理要求（用户配置）+ 基准块（插件已裁决）+ 固定协议。
+    """
+    副脑 system prompt：整理要求（用户配置）+ 基准块（插件已裁决）+ 固定协议。
 
-    基准由插件在代码里裁决（见 resolve_style）后交给副脑执行：配置为基准时锁定其
-    材质基准，`auto` 时由副脑按用户措辞从基准表里选一项；`none(无)`/`default(通用)` 不锁基准。
-    无论哪种情况，副脑都要**从基准出发**把学派、题材、光影氛围、效果与形态补写上去。
+    基准由插件在代码里裁决（见 resolve_style）后交给副脑执行：配置为基准时锁定其材质基准，
+    `auto` 时由副脑按用户措辞从基准表里选一项；`none(无)`/`default(通用)` 不锁基准。无论哪种情况，
+    副脑都要**从基准出发**把学派、题材、光影氛围、效果与形态补写上去。
     """
     base = base.strip() or DEFAULT_OPTIMIZER_SYSTEM
     style_block = optimizer_style_block(style)
@@ -569,11 +588,12 @@ STYLE_AUTO = "auto"
 
 
 def resolve_style(configured: str, requested: str = "") -> str:
-    """解析本轮生效风格（纯逻辑，只处理 auto 联动）。
+    """
+    解析本轮生效风格（纯逻辑，只处理 auto 联动）。
 
     - 配置非 auto：以配置为准，主 LLM 传的基准直接丢弃；
-    - 配置 auto：主 LLM 给出表中的基准之一 → 用它的；给 auto/空/default/none/非法值 →
-      落回 auto（交副脑按用户措辞选）。
+    - 配置 auto：主 LLM 给出表中的基准之一 → 用它的；
+      给 auto/空/default/none/非法值 → 落回 auto（交副脑按用户措辞选）。
     """
     configured = (configured or "").strip().lower() or "default"
     if configured != STYLE_AUTO:
@@ -590,12 +610,13 @@ def style_prompt_suffix(style: str) -> str:
 
 
 def persona_prompt_suffix(style: str) -> str:
-    """Persona 最终 prompt 的降级注入块：非 none/default 风格后缀（若有）+
-    默认第三方视角后缀（总是包含）。仅用于副脑降级且开关启用时。
+    """
+    Persona 最终 prompt 的降级注入块：非 none/default 风格后缀（若有）
+    + 默认第三方视角后缀（总是包含）。仅用于副脑降级且开关启用时。
 
     不注入 optimizer_prompt：那是面向副脑的元指令（"将本轮画面需求整理为…"），
-    不是图片模型能消费的视觉描述，注入会污染出图。用户希望自定义视觉后缀时
-    应写在风格预设/副脑提示词里由副脑消化，降级路径只兜底视角与风格预设。
+    不是图片模型能消费的视觉描述，注入会污染出图。
+    用户希望自定义视觉后缀时应写在风格预设/副脑提示词里由副脑消化，降级路径只兜底视角与风格预设。
     """
     parts: list[str] = []
     style_suffix = style_prompt_suffix(style)
@@ -614,15 +635,16 @@ def compose_persona_prompt(
     primary_label: str = "",
     others=(),
 ) -> str:
-    """组合最终 Persona 图片 prompt。
+    """
+    组合最终 Persona 图片 prompt。
 
     fallback_suffix=False（默认，副脑正常完成时）只做纯拼接，不注入任何后缀；
-    fallback_suffix=True（副脑降级且开关启用时）追加低优先级注入块：非 none/
-    default 风格预设与默认第三方视角后缀（措辞保证与用户明确要求冲突时以
-    用户为准），不再注入副脑自定义提示词（元指令语义，见 persona_prompt_suffix）。
+    fallback_suffix=True（副脑降级且开关启用时）追加低优先级注入块：
+    非 none/default 风格预设与默认第三方视角后缀（措辞保证与用户明确要求冲突时以用户为准），
+    不再注入副脑自定义提示词（元指令语义，见 persona_prompt_suffix）。
 
-    ``others``（``((角色名, 外观摘要), ...)``）非空时改写成多人版：逐角色列出稳定
-    外观并要求全部出现，否则模型常把两个人的特征混在一个人身上。
+    ``others``（``((角色名, 外观摘要), ...)``）非空时改写成多人版：
+    逐角色列出稳定外观并要求全部出现，否则模型常把两个人的特征混在一个人身上。
     """
     if others:
         lines = [f"- {primary_label or 'main character'}: {summary}"]
@@ -643,10 +665,10 @@ def compose_persona_prompt(
 
 
 def merge_camera_request(action: str, camera: str) -> str:
-    """仅当用户明确指定自拍/机位/视角时，把 camera 以 Camera request 并入 action。
+    """
+    仅当用户明确指定自拍/机位/视角时，把 camera 以 Camera request 并入 action。
 
-    返回新的 action 文本；camera 为空时原样返回（默认第三方视角由副脑规则或
-    降级注入块兜底）。
+    返回新的 action 文本；camera 为空时原样返回（默认第三方视角由副脑规则或降级注入块兜底）。
     """
     camera = (camera or "").strip()
     if not camera:
@@ -657,9 +679,10 @@ def merge_camera_request(action: str, camera: str) -> str:
 
 
 def sanitize_caption(text: str, max_length: int = 300) -> str:
-    """整理配文：压缩空白并按长度截断。
+    """
+    整理配文：压缩空白并按长度截断。
 
-    不做 ChatMemory `<cm_*>` 标签清洗：那是 CM 装饰链的职责，imago 不耦合
-    其他插件的内部格式；配文经主动发送走装饰链时由 CM 自行清理。
+    不做 ChatMemory `<cm_*>` 标签清洗：那是 CM 装饰链的职责，imago 不耦合其他插件的内部格式；
+    配文经主动发送走装饰链时由 CM 自行清理。
     """
     return " ".join((text or "").split())[:max_length]

@@ -8,7 +8,8 @@ from ..core.models import GenerationRequest
 
 
 class OpenAIImageAdapter(ProviderAdapter):
-    """OpenAI 兼容的 images 接口：无参考图走 generations（JSON），有参考图走 edits。
+    """
+    OpenAI 兼容的 images 接口：无参考图走 generations（JSON），有参考图走 edits。
 
     请求字段按「协议默认值 → 节点自定义参数 → 工具附加参数 → 保留字段」合并：
     ``model``/``prompt``/``n``/``size`` 永远由插件按本轮请求写死，自定义参数只补其余字段。

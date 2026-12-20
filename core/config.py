@@ -40,11 +40,12 @@ CUSTOM_KEY = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
 
 
 def parse_custom_params(value: Any) -> tuple[tuple[str, str], ...]:
-    """解析节点的「自定义参数」文本：每行一条 ``key=value``（也接受 ``key: value``）。
+    """
+    解析节点的「自定义参数」文本：每行一条 ``key=value``（也接受 ``key: value``）。
 
-    值保持原样字符串，类型还原交给适配器（JSON 标量按类型发送，表单按字符串发送）。
-    非法行、注释行（``#``）和重复键直接跳过——写错一行不该让整个节点失效，重复键保留
-    第一次出现的值。``size`` 也走这里，不再有单独的尺寸字段。
+    值保持原样字符串，类型还原交给适配器（JSON 标量按类型发送，表单按字符串发送）。非法行、
+    注释行（``#``）和重复键直接跳过——写错一行不该让整个节点失效，重复键保留第一次出现的值。
+    ``size`` 也走这里，不再有单独的尺寸字段。
     """
     raw = value if isinstance(value, (list, tuple)) else str(value or "").splitlines()
     items: list[tuple[str, str]] = []
@@ -74,7 +75,7 @@ TYPED_KEYS_BY_API = {
     "custom_endpoint": ("size",),
 }
 
-# 配置页把质量拆成两个互斥字段（condition 只支持“等于”，这样 Gemini 才不会显示）
+# 配置页把质量拆成两个互斥字段（condition 只支持「等于」，这样 Gemini 才不会显示）
 QUALITY_KEYS = {"openai_image": "quality_openai", "xai_image": "quality_xai"}
 
 
@@ -88,10 +89,11 @@ def _typed_value(item: Mapping[str, Any], api_type: str, key: str) -> Any:
 
 
 def provider_custom_params(item: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
-    """节点的有效自定义参数：``custom_params`` 文本 + 配置页的 size/quality/nsfw 控件。
+    """
+    节点的有效自定义参数：``custom_params`` 文本 + 配置页的 size/quality/nsfw 控件。
 
-    控件优先于文本（配置页保存的就是控件值），控件留空表示删除该键；旧 ``default_size``
-    在没有 size 时补成一条 size，兼容 1.2.x 配置。
+    控件优先于文本（配置页保存的就是控件值），控件留空表示删除该键；
+    旧 ``default_size`` 在没有 size 时补成一条 size，兼容 1.2.x 配置。
     """
     params = dict(parse_custom_params(item.get("custom_params", "")))
     api_type = str(item.get("api_type", "")).strip()
@@ -114,7 +116,8 @@ def provider_custom_params(item: Mapping[str, Any]) -> tuple[tuple[str, str], ..
 
 
 def split_custom_params(text: Any, keys: tuple[str, ...]) -> tuple[dict[str, str], str]:
-    """把页面提交的 ``custom_params`` 文本拆成「控件字段」与「其余文本」。
+    """
+    把页面提交的 ``custom_params`` 文本拆成「控件字段」与「其余文本」。
 
     只有该协议支持的键会被拆出来（``custom_endpoint`` 传空元组，全部留在文本里），
     避免把用户手写的参数挪进该协议不认的控件字段后丢掉。
@@ -134,10 +137,11 @@ def _ids(value: Any) -> frozenset[str]:
 
 
 def _style(value: Any) -> str:
-    """解析 optimizer_style：现用内部键或 WebUI 标签，其余一律回退 default(通用)。
+    """
+    解析 optimizer_style：现用内部键或 WebUI 标签，其余一律回退 default(通用)。
 
-    不做旧值兼容：1.1.6 之前的标签（`anime(动漫)`、`3d(3D渲染)` 等）不再识别，
-    升级后需要重新选一次；旧配置不会被改写，只是解析结果落到 default(通用)。
+    不做旧值兼容：1.1.6 之前的标签（`anime(动漫)`、`3d(3D渲染)` 等）不再识别，升级后需要重新选一次；
+    旧配置不会被改写，只是解析结果落到 default(通用)。
     """
     text = str(value).strip()
     if text in STYLES:
@@ -223,13 +227,14 @@ def load_config(raw: Mapping[str, Any]) -> RuntimeConfig:
 
 
 def optimizer_in_use(cfg: RuntimeConfig, *, persona: bool, plain_draw_tool: bool) -> bool:
-    """本轮任务是否调用副脑（纯逻辑，与风格联动完全独立）。
+    """
+    本轮任务是否调用副脑（纯逻辑，与风格联动完全独立）。
 
     - `enable_optimizer` 是副脑总开关，关闭时任何路径都不调用；
     - Persona 出镜任务在总开关开启时始终调用；
-    - 普通绘图只有来自 LLM 工具（`generate_image`）且 `optimize_plain_draw` 开启
-      时才调用——该开关只决定这件事，不参与风格裁决（风格联动见
-      `core.prompting.resolve_style`，唯一联动点是配置为 `auto`）。
+    - 普通绘图只有来自 LLM 工具（`generate_image`）
+      且 `optimize_plain_draw` 开启时才调用——该开关只决定这件事，
+      不参与风格裁决（风格联动见 `core.prompting.resolve_style`，唯一联动点是配置为 `auto`）。
     """
     if not cfg.optimizer_enabled:
         return False
@@ -239,7 +244,8 @@ def optimizer_in_use(cfg: RuntimeConfig, *, persona: bool, plain_draw_tool: bool
 
 
 def style_arg_consumed(cfg: RuntimeConfig, *, use_optimizer: bool) -> bool:
-    """主 LLM 传的基准参数是否会被本轮消费（纯逻辑）。
+    """
+    主 LLM 传的基准参数是否会被本轮消费（纯逻辑）。
 
     会被消费的只有两种情形：
 

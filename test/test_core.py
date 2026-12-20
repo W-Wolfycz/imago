@@ -1,7 +1,8 @@
-"""插件核心逻辑的单元测试。
+"""
+插件核心逻辑的单元测试。
 
-组织方式：**一个被测函数一个测试**，测试内用 `subTest` 跑多组输入。docstring 写清
-「测哪个函数 / 改错会怎样 / 覆盖哪些分支」，便于改代码时按函数定位。
+组织方式：**一个被测函数一个测试**，测试内用 `subTest` 跑多组输入；
+docstring 一句话说明被测函数与改错后的静默失效，便于按函数定位。
 """
 
 import io
@@ -18,7 +19,7 @@ from imago.core.dedup import DEDUPE_WINDOW_SECONDS, is_duplicate_request
 from imago.core.errors import DuplicateImage, ProviderError, safe_creation_error_message
 from imago.core.images import shrink
 from imago.core.models import ImageInput, QuotaConfig, TaskState
-from imago.core.persona_lookup import allocate_reference_budget
+from imago.core.persona_lookup import allocate_reference_budget, split_photo_target
 from imago.core.security import (
     ensure_child, parse_extra_params, redact, redact_debug, safe_component,
 )
@@ -31,14 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ClockTests(unittest.TestCase):
     def test_day_key(self):
-        """测 `day_key`：按插件配置时区取 ISO 日期键。
-
-        改错会怎样：忽略时区或时区非法时不报错，日切差几小时，额度刷新与每日签到
-        按错的「今天」计算（多领或漏领），页面上完全看不出来。
-
-        覆盖分支：配置时区、UTC、非法时区（返回失败标记）、空时区、首尾空白、
-        naive datetime 补 tzinfo。
-        """
+        """`day_key` 忽略配置时区会让额度刷新与签到按错的日期计算。"""
         midnight_utc = datetime(2026, 11, 14, 23, 30, tzinfo=timezone.utc)
         cases = [
             ("配置时区", "Asia/Shanghai", midnight_utc, ("2026-11-15", False)),
@@ -64,14 +58,7 @@ class ClockTests(unittest.TestCase):
 
 class SecurityTests(unittest.TestCase):
     def test_parse_extra_params(self):
-        """测 `parse_extra_params`：把 `--key value` 解析成附加参数。
-
-        改错会怎样：保留键被放行会覆盖 n/model/size 放大成本或改配置；解析过松会把
-        用户输入拼进请求体。这些都不报错，只是出图结果或账单不对。
-
-        覆盖分支：正常两键、带引号的值、保留键拒绝、大写键、奇数 token、非 `--` 前缀、
-        非法键名（首字符/长度）。
-        """
+        """`parse_extra_params` 放行保留键会覆盖 n/model/size，成本或配置被悄悄改掉。"""
         self.assertEqual(
             parse_extra_params('--quality high --seed "12"'),
             {"quality": "high", "seed": "12"},
@@ -88,12 +75,7 @@ class SecurityTests(unittest.TestCase):
                     parse_extra_params(bad)
 
     def test_redact(self):
-        """测 `redact`：把凭据与 base64 图片从任意值里抹掉。
-
-        改错会怎样：漏字段会把 key、图片数据写进日志（静默泄漏），事后无从追查。
-
-        覆盖分支：`key=value` 形式、data URI 图片、非字符串（dict 转 JSON）、普通文本原样。
-        """
+        """`redact` 漏掉 JSON 形态的凭据会让 token 尾巴进日志。"""
         self.assertNotIn("secret", redact("api_key=secret"))
         self.assertIn("<redacted>", redact("api_key=secret"))
         self.assertNotIn("AAAA", redact("data:image/png;base64,AAAA"))
@@ -111,13 +93,7 @@ class SecurityTests(unittest.TestCase):
                 self.assertNotIn(secret, redact(text))
 
     def test_redact_debug(self):
-        """测 `redact_debug`：DEBUG 追踪内容的脱敏，还要抹掉 URL、长数字、本地路径。
-
-        改错会怎样：DEBUG 日志会带出上游 URL（含 query 里的 key）、用户 id、绝对路径。
-
-        覆盖分支：凭据、URL、6 位以上数字、POSIX 路径、Windows 路径、5 位数字不替换、
-        超长内容不截断（截断会破坏「不要静默切除数据」的约定）。
-        """
+        """`redact_debug` 漏脱敏会把上游 URL、用户 id、绝对路径写进 DEBUG 日志。"""
         mixed = redact_debug(
             "token=secret https://example.invalid/i?id=12 /tmp/private/a.png 123456789"
         )
@@ -131,12 +107,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(redact_debug(long_text), long_text)
 
     def test_ensure_child(self):
-        """测 `ensure_child`：把候选路径限制在 root 之下。
-
-        改错会怎样：越界路径被放行，persona 目录外的任意文件可被读写且不报错。
-
-        覆盖分支：合法子路径、`..` 越界、candidate 等于 root 本身。
-        """
+        """`ensure_child` 放行越界路径，persona 目录外的文件可被读写且不报错。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.assertEqual(ensure_child(root, root / "a").parent, root.resolve())
@@ -145,12 +116,7 @@ class SecurityTests(unittest.TestCase):
                 ensure_child(root, root / ".." / "escape")
 
     def test_safe_component(self):
-        """测 `safe_component`：把任意标识符编码成安全文件名片段。
-
-        改错会怎样：路径分隔符或 `..` 漏出去，写文件时越界到 persona 目录之外。
-
-        覆盖分支：普通名（hex 可还原）、空串、纯空白、`.`、`..`、含 `../` 的穿越串。
-        """
+        """`safe_component` 漏掉路径分隔符或 `..` 会写出 persona 目录之外。"""
         encoded = safe_component("persona_demo")
         self.assertEqual(bytes.fromhex(encoded).decode("utf-8"), "persona_demo")
         for bad in ("", "   ", ".", ".."):
@@ -164,13 +130,7 @@ class SecurityTests(unittest.TestCase):
 
 class ImageShrinkTests(unittest.TestCase):
     def test_shrink(self):
-        """测 `shrink`：超限参考图降采样并转 JPEG，合格图原样返回。
-
-        改错会怎样：原图 10MB 发出去请求体几十 MB，中转截断后模型只看到边缘，
-        出图跑成景物；反过来不该动的时候重编码会白掉画质并改 mime。
-
-        覆盖分支：超大噪声图（尺寸+体积都超）、小图原样、坏数据原样。
-        """
+        """`shrink` 不压超大图会让请求体被中转截断，出图跑成景物。"""
         from PIL import Image
 
         source = io.BytesIO()
@@ -190,14 +150,7 @@ class ImageShrinkTests(unittest.TestCase):
 
 class PersonaLookupTests(unittest.TestCase):
     def test_allocate_reference_budget(self):
-        """测 `allocate_reference_budget`：把参考图名额按角色轮转分配。
-
-        改错会怎样：名额被图多的角色占满，合照少一个人，出图后才发现；或分配之和
-        超过预算，请求被上游截断。
-
-        覆盖分支：名额不足按顺序优先、名额够均分、角色无图不占名额、预算 0、
-        `per_group_min`、空列表、负数参数。
-        """
+        """`allocate_reference_budget` 分配失衡会让合照少一个人，出图后才发现。"""
         cases = [
             ((3, [8, 8]), [2, 1]),
             ((1, [8, 8]), [1, 0]),
@@ -213,16 +166,28 @@ class PersonaLookupTests(unittest.TestCase):
         self.assertEqual(allocate_reference_budget(4, [2, 2, 2], per_group_min=2), [2, 2, 0])
         self.assertEqual(allocate_reference_budget(5, []), [])
 
+    def test_split_photo_target(self):
+        """`split_photo_target` 把描述首词误当角色名会换一个人出镜且不报错。"""
+        known = ["角色甲", "角色乙"]
+        cases = [
+            ("角色甲 在海边看日落", ("角色甲", "在海边看日落")),
+            ("  角色乙   在跑步  ", ("角色乙", "在跑步")),
+            ("一个女孩在海边", None),
+            ("角色丙 在跑步", None),
+            ("角色甲", None),
+            ("角色甲    ", None),
+            ("", None),
+            ("   ", None),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(split_photo_target(text, known), expected)
+        self.assertIsNone(split_photo_target("角色甲 描述", []))
+
 
 class PersonaStoreTests(unittest.TestCase):
     def test_prune_task_cache(self):
-        """测 `PersonaStore.prune_task_cache`：超过总量上限时从最旧的终态任务开始删。
-
-        改错会怎样：永不清理＝磁盘无限增长；误删在途任务的 protected 目录＝输出当场消失。
-
-        覆盖分支：超限时删中间保留 protected 与最新、未超限不删、`max_bytes` 下限抬到
-        16MB、protected 含非法 id 时报错。
-        """
+        """`prune_task_cache` 误删 protected 目录会让在途输出当场消失，永不清理则磁盘无限增长。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 16 * 1024 * 1024)
             base = time.time() - 300
@@ -249,14 +214,7 @@ class PersonaStoreTests(unittest.TestCase):
                 store.prune_task_cache(16 * 1024 * 1024, protected={"不是任务ID"})
 
     def test_update_task_manifest(self):
-        """测 `PersonaStore.update_task_manifest`：任务清单按字段**合并**写入。
-
-        改错会怎样：后写的一项覆盖整份清单，任务页看不到输入/输出统计；或写进身份字段
-        （manifest 会被页面直接展示）。
-
-        覆盖分支：首次写入补齐 task_id/created_at、两次写入字段并存、created_at 保留
-        而 updated_at 变化。
-        """
+        """`update_task_manifest` 不按字段合并会让后写的项覆盖整份任务清单。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             task_id = "a" * 32
@@ -281,12 +239,7 @@ class PersonaStoreTests(unittest.TestCase):
             self.assertEqual(again["input_count"], 1)
 
     def test_task_output_file(self):
-        """测 `PersonaStore.task_output_file`：把 `(task_id, filename)` 解析成结果图路径。
-
-        改错会怎样：允许带路径的文件名＝任务页能读到任务目录外的任意文件（路径穿越）。
-
-        覆盖分支：正常文件名、`../task.json`、子目录、绝对路径、不存在的文件。
-        """
+        """`task_output_file` 放行带路径的文件名，任务页可读到任务目录外的任意文件。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             task_id = "a" * 32
@@ -302,13 +255,7 @@ class PersonaStoreTests(unittest.TestCase):
                 store.task_output_file(task_id, "missing.png")
 
     def test_load_summaries(self):
-        """测 `PersonaStore._load_summaries`：读摘要缓存文件。
-
-        改错会怎样：解析失败返回空字典，下一次保存任意角色就把整份文件覆盖成单条，
-        其余角色的摘要永久丢失——这件事没有任何提示。
-
-        覆盖分支：文件不存在、JSON 损坏（报错且原文件不变）、顶层非对象、正常 dict。
-        """
+        """`_load_summaries` 解析失败返回空字典，下一次保存会把整份摘要覆盖成单条。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             self.assertEqual(store._load_summaries(), {})
@@ -329,14 +276,7 @@ class PersonaStoreTests(unittest.TestCase):
             self.assertEqual(store._load_summaries()["p"]["summary"], "ok")
 
     def test_set_summary(self):
-        """测 `PersonaStore.set_summary`：写入外观摘要。
-
-        改错会怎样：硬截断会切在词中间且不告知用户（自动摘要此前 220 字截断）；
-        空白摘要写进去会让出图 prompt 里多一段空壳。
-
-        覆盖分支：正常写入（空白归一化、source_hash、manual 标记）、空白拒绝、
-        超长拒绝且不落盘、恰好上限成功、参考图缺失记 missing、不覆盖其他角色。
-        """
+        """`set_summary` 硬截断会切在词中间且不告知用户，超长摘要静默变形。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             item = store.set_summary("演示角色甲", "prompt", "  白发   红瞳  ", manual=True)
@@ -360,13 +300,7 @@ class PersonaStoreTests(unittest.TestCase):
             self.assertEqual(store.get_summary("演示角色丙", "")["summary"], "边" * 1200)
 
     def test_get_summary(self):
-        """测 `PersonaStore.get_summary`：读已保存的摘要。
-
-        改错会怎样：摘要被 prompt 变化冲掉会让外观漂移且无报错。
-
-        覆盖分支：未保存过返回 None、prompt 变化不失效、manual 覆盖后读到新值、
-        不同角色互不串。
-        """
+        """`get_summary` 让 prompt 变化冲掉摘要，外观会悄悄漂移。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             self.assertIsNone(store.get_summary("演示角色甲", ""))
@@ -378,14 +312,7 @@ class PersonaStoreTests(unittest.TestCase):
             self.assertEqual(store.get_summary("演示角色甲", "new")["summary"], "manual")
 
     def test_add_reference(self):
-        """测 `PersonaStore.add_reference`：把参考图存进角色目录并按内容去重。
-
-        改错会怎样：同内容重复堆图占空间；或格式/大小校验失守，坏图进素材库，
-        后续识图整批失败。
-
-        覆盖分支：首次保存、同内容重复（DuplicateImage）、不同内容、非图片格式、
-        空数据、超过单图上限。
-        """
+        """`add_reference` 漏掉去重或格式校验，同图重复堆空间或坏图进素材库。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             first = store.add_reference("演示角色甲", b"image", "image/png")
@@ -401,14 +328,7 @@ class PersonaStoreTests(unittest.TestCase):
                         store.add_reference("演示角色乙", data, mime)
 
     def test_persona_dir(self):
-        """测 `PersonaStore.persona_dir`：把角色 id 映射到素材目录。
-
-        改错会怎样：只读接口顺手建目录会让任意 id 都留下永久垃圾目录，还会让
-        「目录是否存在」的判断自我成立；路径非法字符不处理会写出目录外。
-
-        覆盖分支：只读不建目录、旧哈希目录按 legacy 路径返回、`create=True` 写 marker、
-        非法字符替换、同名冲突退回 hash 后缀。
-        """
+        """`persona_dir` 只读调用顺手建目录会留下永久垃圾目录，非法字符不处理会写出目录外。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             self.assertEqual(store.list_references("ghost_persona"), [])
@@ -428,13 +348,7 @@ class PersonaStoreTests(unittest.TestCase):
             self.assertEqual(store.persona_dir("a/b").name, "a_b")
 
     def test_migrate_legacy_dirs(self):
-        """测 `PersonaStore.migrate_legacy_dirs`：把旧十六进制目录改名成可读名。
-
-        改错会怎样：用户根本找不到哪个人设的图；改名时覆盖已存在的可读目录会丢素材。
-
-        覆盖分支：十六进制目录改名并写 marker、非十六进制目录不动、目标已存在则跳过、
-        非 UTF-8 的十六进制名跳过。
-        """
+        """`migrate_legacy_dirs` 改名时覆盖已有可读目录会丢素材，旧哈希目录不动则用户找不到图。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             base = Path(tmp) / "persona_references"
@@ -466,13 +380,7 @@ class PersonaStoreTests(unittest.TestCase):
             self.assertEqual({p.name for p in existing.iterdir()}, set())
 
     def test_list_references(self):
-        """测 `PersonaStore.list_references`：列角色目录里的参考图。
-
-        改错会怎样：把 `persona.json` 或子目录当参考图发出去，识图直接失败；
-        目录不存在时顺手创建会污染数据目录。
-
-        覆盖分支：目录不存在返回空且不建目录、排除 marker 与子目录、多文件稳定排序。
-        """
+        """`list_references` 把 marker 或子目录当参考图发出去，识图直接失败。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             self.assertEqual(store.list_references("ghost_persona"), [])
@@ -487,13 +395,7 @@ class PersonaStoreTests(unittest.TestCase):
             )
 
     def test_create_local_persona(self):
-        """测 `PersonaStore.create_local_persona`：新建只有名字的本地角色。
-
-        改错会怎样：名字带路径/非法字符时目录名被改写，角色名与人设、会话对不上；
-        重复建报错会让页面按钮变成一次性。
-
-        覆盖分支：新建、重复建幂等、非法名字拒绝。
-        """
+        """`create_local_persona` 名字带非法字符时目录名被改写，角色名与人设对不上。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             self.assertTrue(store.create_local_persona("测试角色")["created"])
@@ -508,12 +410,7 @@ class PersonaStoreTests(unittest.TestCase):
                         store.create_local_persona(bad)
 
     def test_delete_local_persona(self):
-        """测 `PersonaStore.delete_local_persona`：删除本地角色并清掉它的摘要。
-
-        改错会怎样：只删目录不清摘要，重建同名角色会带着上一份旧摘要出图。
-
-        覆盖分支：有图有摘要、不存在、其他角色摘要保留。
-        """
+        """`delete_local_persona` 只删目录不清摘要，重建同名角色会带旧摘要出图。"""
         with tempfile.TemporaryDirectory() as tmp:
             store = PersonaStore(Path(tmp), 1024)
             store.create_local_persona("测试角色")
@@ -529,12 +426,7 @@ class PersonaStoreTests(unittest.TestCase):
 
 class QuotaStoreTests(unittest.TestCase):
     def test_terminal_refund_amount(self):
-        """测 `terminal_refund_amount`：终态任务该退多少额度。
-
-        改错会怎样：该退的不退＝静默吞掉用户额度；不该退的退了＝可以刷额度。
-
-        覆盖分支：各 TaskState 的取值、charged=0、负数、字符串数字。
-        """
+        """`terminal_refund_amount` 退错额度：该退的不退是吞额度，不该退的退了可刷额度。"""
         for state in TaskState:
             expected = 3 if state in (TaskState.FAILED, TaskState.CANCELLED) else 0
             with self.subTest(state=state.value):
@@ -544,14 +436,7 @@ class QuotaStoreTests(unittest.TestCase):
         self.assertEqual(terminal_refund_amount(TaskState.CANCELLED, "3"), 3)
 
     def test_refresh(self):
-        """测 `QuotaStore._refresh`（经 inspect/adjust 观察）：每日刷新把余额重置到目标值。
-
-        改错会怎样：漏算某种余额状态＝额度悄悄算错（低于目标不补、高于目标不削）；
-        同日重复刷新会把当天消耗的额度又补回来。
-
-        覆盖分支：首次 inspect 初始化、同日不重刷、跨日重置、高于目标被削减、
-        `daily_refresh_enabled=False` 不重置。
-        """
+        """`_refresh` 漏算某种余额状态会让额度悄悄算错，同日重复刷新会补回已消耗的额度。"""
         with tempfile.TemporaryDirectory() as tmp:
             today = ["2026-07-22"]
             policy = QuotaConfig(enabled=True, daily_refresh_enabled=True, daily_quota_target=2)
@@ -572,14 +457,7 @@ class QuotaStoreTests(unittest.TestCase):
             self.assertEqual(store.inspect("10002", off).quota, 7)
 
     def test_can_consume(self):
-        """测 `QuotaStore.can_consume`：只查询能不能扣，不改余额。
-
-        改错会怎样：黑名单被额度不足掩盖——把黑名单整段架空、只靠 0 额度拒绝也能让
-        `.allowed` 为 False，用户看到的是「额度不足」而不是「被拉黑」。
-
-        覆盖分支：黑名单（同时也在白名单）、无限白名单、禁用额度、余额不足、余额刚好、
-        查询后余额不变。
-        """
+        """`can_consume` 让黑名单被额度不足掩盖，用户看到的是额度不足而不是被拉黑。"""
         with tempfile.TemporaryDirectory() as tmp:
             policy = QuotaConfig(
                 enabled=True,
@@ -608,14 +486,7 @@ class QuotaStoreTests(unittest.TestCase):
             self.assertEqual(store.inspect("10004", policy).quota, 2)
 
     def test_consume(self):
-        """测 `QuotaStore.consume`：实际扣额度并落盘。
-
-        改错会怎样：扣成负数、金额算错、或黑名单只挡查询不挡扣费——都在页面显示正常，
-        只有余额对不上。
-
-        覆盖分支：正常扣、余额不足不扣、黑名单、无限白名单、禁用额度、非法 amount 归一、
-        跨日先刷新再扣。
-        """
+        """`consume` 扣成负数、算错金额或黑名单只挡查询不挡扣费，页面都正常只有余额不对。"""
         with tempfile.TemporaryDirectory() as tmp:
             policy = QuotaConfig(
                 enabled=True, daily_quota_target=5,
@@ -653,14 +524,7 @@ class QuotaStoreTests(unittest.TestCase):
             self.assertEqual(fresh.consume("10004", 1, policy2).snapshot.quota, 3)
 
     def test_refund(self):
-        """测 `QuotaStore.refund`：把一次任务实际扣掉的额度退回去。
-
-        改错会怎样：失败/取消不退额度＝静默吞掉用户额度；或退款时被每日刷新重置，
-        退了个错的数。
-
-        覆盖分支：普通退款、黑名单用户仍加分、禁用额度仍加分、amount=0 不变、
-        跨日先刷新再加。
-        """
+        """`refund` 失败不退额度是吞额度，退款被每日刷新重置会退错数。"""
         with tempfile.TemporaryDirectory() as tmp:
             policy = QuotaConfig(
                 enabled=True, daily_quota_target=5,
@@ -688,14 +552,7 @@ class QuotaStoreTests(unittest.TestCase):
             self.assertEqual(cross.refund("10005", 2, policy2).quota, 4)
 
     def test_checkin(self):
-        """测 `QuotaStore.checkin`：每日签到发额度。
-
-        改错会怎样：签到可重复领奖＝静默多发额度；或屏蔽状态判断顺序错，黑名单用户
-        靠签到把额度加上去。
-
-        覆盖分支：首次成功（reward 取注入的 randint）、同日第二次被拒、跨日再来、
-        未启用签到、黑名单、无限白名单、randint 入参。
-        """
+        """`checkin` 可重复领奖会静默多发额度，黑名单判断顺序错可让黑名单用户靠签到加额度。"""
         with tempfile.TemporaryDirectory() as tmp:
             today = ["2026-07-22"]
             policy = QuotaConfig(
@@ -726,14 +583,7 @@ class QuotaStoreTests(unittest.TestCase):
             self.assertIn("无限额度白名单", store.checkin("vip", policy).reason)
 
     def test_set_many(self):
-        """测 `QuotaStore.set_many`：整表保存额度。
-
-        改错会怎样：抹掉签到日期＝当天能二次签到白拿额度；`prune` 失效＝页面上删掉的行
-        重新出现。
-
-        覆盖分支：正常写入、保留签到日期、负数/重复/非 dict 拒绝、`prune=True` 删掉
-        未提交的 ID、`prune=False` 保留。
-        """
+        """`set_many` 抹掉签到日期会让当天二次签到，整表保存误删未提交账号会让额度记录消失。"""
         with tempfile.TemporaryDirectory() as tmp:
             policy = QuotaConfig(
                 enabled=True, checkin_enabled=True, checkin_quota_min=1, checkin_quota_max=1,
@@ -761,20 +611,73 @@ class QuotaStoreTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         store.set_many(bad, policy)
 
-            pruned = store.set_many([{"user_id": "10002", "quota": 5}], policy, prune=True)
-            self.assertEqual([row["user_id"] for row in pruned], ["10002"])
+            kept = store.set_many([{"user_id": "10002", "quota": 5}], policy)
+            self.assertEqual(
+                {row["user_id"]: row["quota"] for row in kept},
+                {"10001": 1, "10002": 5},
+            )
+
+    def test_list_rows(self):
+        """`list_rows` 打开管理页会批量刷新或写入配置 ID，让活跃判断和来源失真。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            today = ["2026-07-22"]
+            policy = QuotaConfig(
+                enabled=True, daily_refresh_enabled=True, daily_quota_target=5,
+                blacklist_ids=frozenset({"10002"}),
+                unlimited_whitelist_ids=frozenset({"10003"}),
+            )
+            store = QuotaStore(Path(tmp), lambda: today[0])
+            store.adjust("10001", "set", 7, policy)
+            today[0] = "2026-07-23"
+            rows = {row["user_id"]: row for row in store.list_rows(policy)}
+            self.assertEqual(set(rows), {"10001", "10002", "10003"})
+            self.assertEqual(rows["10001"]["quota"], 7)
+            self.assertEqual(rows["10001"]["last_refresh_date"], "2026-07-22")
+            self.assertTrue(rows["10001"]["tracked"])
+            self.assertTrue(rows["10002"]["blocked"])
+            self.assertFalse(rows["10002"]["tracked"])
+            self.assertTrue(rows["10003"]["unlimited"])
+            self.assertFalse(rows["10003"]["tracked"])
+            saved = json.loads((Path(tmp) / "quotas.json").read_text("utf-8"))
+            self.assertEqual(set(saved["users"]), {"10001"})
+            store.list_rows(policy)
+            reread = json.loads((Path(tmp) / "quotas.json").read_text("utf-8"))
+            self.assertEqual(reread["users"]["10001"]["quota"], 7)
+            self.assertEqual(reread["users"]["10001"]["last_refresh_date"], "2026-07-22")
+
+    def test_prune_inactive(self):
+        """`prune_inactive` 阈值写宽会误删活跃账号，删掉配置 ID 或漏删超期记录都会让清理失真。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            now = 1_000_000.0
+            cutoff = int(now - 3 * 86400)
+            users = {
+                "10001": {"quota": 1, "last_refresh_date": "2026-07-18", "last_checkin_date": "", "updated_at": cutoff - 1},
+                "10002": {"quota": 2, "last_refresh_date": "2026-07-19", "last_checkin_date": "", "updated_at": cutoff},
+                "10003": {"quota": 3, "last_refresh_date": "2026-07-20", "last_checkin_date": "", "updated_at": cutoff + 1},
+                "10004": {"quota": 4, "last_refresh_date": "", "last_checkin_date": "", "updated_at": 0},
+            }
+            (Path(tmp) / "quotas.json").write_text(json.dumps({"version": 1, "users": users}), encoding="utf-8")
+            policy = QuotaConfig(
+                enabled=True,
+                blacklist_ids=frozenset({"20001"}),
+                unlimited_whitelist_ids=frozenset({"20002"}),
+            )
+            store = QuotaStore(Path(tmp), lambda: "2026-07-22")
+            self.assertEqual(store.prune_inactive(now=now), 2)
+            saved = json.loads((Path(tmp) / "quotas.json").read_text("utf-8"))
+            self.assertEqual(set(saved["users"]), {"10002", "10003"})
+            rows = {row["user_id"]: row for row in store.list_rows(policy)}
+            self.assertEqual(set(rows), {"10002", "10003", "20001", "20002"})
+            self.assertTrue(rows["20001"]["blocked"])
+            self.assertFalse(rows["20001"]["tracked"])
+            self.assertTrue(rows["20002"]["unlimited"])
+            self.assertFalse(rows["20002"]["tracked"])
+            self.assertEqual(store.prune_inactive(now=now), 0)
 
 
 class ProviderTests(unittest.TestCase):
     def test_file_uri_with_key(self):
-        """测 `_file_uri_with_key`：只在同域的文件地址上补 API key。
-
-        改错会怎样：把 key 拼到第三方对象存储 URL 上＝把密钥泄漏给外部；或该拼不拼，
-        下载 401。
-
-        覆盖分支：同域无 query、同域带 `?alt=`、已含 key、空 key、异域、空 api_host、
-        大小写不同的同域、需要 percent-encode 的 key。
-        """
+        """`_file_uri_with_key` 把 key 拼到第三方 URL 会泄漏密钥，该拼不拼则下载 401。"""
         from imago.providers.gemini import _file_uri_with_key
 
         cases = [
@@ -801,13 +704,8 @@ class ProviderTests(unittest.TestCase):
 
 class SafeCreationErrorTests(unittest.TestCase):
     def test_safe_creation_error_message(self):
-        """测 `safe_creation_error_message`：把异常转成可以给用户看的文案。
-
-        改错会怎样：白名单放宽会把内部细节直达用户；收得太紧会把合法错误吞成一句
-        通用的「任务参数无效」，用户照着改都没法改。
-
-        覆盖分支：白名单原文、前缀白名单、拼接变体拒绝、HTTP 状态码三位数规则、
-        未知异常通用化、含密钥的异常脱敏。
+        """
+        `safe_creation_error_message` 白名单放宽会泄漏内部细节，收太紧会把合法错误吞成通用文案。
         """
         for text in (
             "参考图过大", "远程响应不是图片", "不允许访问私网或本地地址", "图片格式或大小不符合要求",
@@ -848,14 +746,7 @@ class ProviderErrorDetailTests(unittest.IsolatedAsyncioTestCase):
             return self._text or ""
 
     async def test_response_json(self):
-        """测 `ProviderAdapter.response_json`：解析上游响应，把错误信息带进异常。
-
-        改错会怎样：嵌套 error 不解析＝用户只看到 HTTP 400，排障信息全丢；错误串
-        不脱敏＝上游 key 进日志。
-
-        覆盖分支：400 + 嵌套 error（message/type/code）、400 + 非 JSON 文本、
-        400 + 空体、200 + 合法 JSON。
-        """
+        """`response_json` 不解析嵌套 error 会丢掉排障信息，不脱敏会让上游 key 进日志。"""
         nested = {
             "error": {
                 "message": "图片尺寸超限",
@@ -888,14 +779,7 @@ class ProviderErrorDetailTests(unittest.IsolatedAsyncioTestCase):
 
 class DuplicateRequestTests(unittest.TestCase):
     def test_is_duplicate_request(self):
-        """测 `is_duplicate_request`：判断这条消息是否与已有任务重复。
-
-        改错会怎样：判重失效＝同一条消息重复建任务、重复扣额度；判得过重＝用户重复
-        发同样的画面被误拦。
-
-        覆盖分支：同一触发消息 ID（措辞不同也重复）、新消息 ID、缺 ID 退化到内容+窗口、
-        窗口边界、在途任务超窗仍算重复、双方有 ID 时只比 ID、空记录。
-        """
+        """`is_duplicate_request` 判重失效会重复建任务扣额度，判得过重会误拦重复画面。"""
         records = [{"dedupe_key": "A", "trigger_message_id": "m1", "created_at": 100.0}]
         cases = [
             ("同消息不同措辞", records, dict(dedupe_key="B", trigger_message_id="m1", now=101.0), True),

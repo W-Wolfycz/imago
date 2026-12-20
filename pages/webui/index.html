@@ -34,7 +34,7 @@
         <article class="card">
           <div class="reference-heading"><h3>Persona 参考图</h3><p>支持 PNG、JPEG、WebP 和 GIF，可一次选择多张。</p></div>
           <div class="upload"><input id="reference-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple><button id="upload" disabled>上传所选图片</button></div>
-          <p class="reference-note">勾选的图片仅在手动点击“重建外观摘要”时交给识图模型；未勾选的图片仍可作为 T2I 参考图。</p><div id="gallery" class="gallery"><p class="empty">尚无参考图</p></div>
+          <p class="reference-note">勾选的图片仅在手动点击「重建外观摘要」时交给识图模型；未勾选的图片仍可作为 T2I 参考图。</p><div id="gallery" class="gallery"><p class="empty">尚无参考图</p></div>
         </article>
       </div>
     </section>
@@ -63,14 +63,14 @@
       <div class="quota-management">
         <div class="quota-intro">
           <div><p class="eyebrow">额度管理</p><h2>ID 对应额度</h2><p>点击列名排序；黑名单和无限白名单在插件配置中维护。用户仅按 ID 识别，不维护可能过期的昵称。</p></div>
-          <button id="add-quota-row" type="button">新增 ID</button>
+          <div class="quota-intro-actions"><button id="prune-inactive-quotas" type="button" class="danger-button" title="删除超过 3 天没有额度数据的账号记录">删除不活跃账号</button><button id="add-quota-row" type="button">新增 ID</button></div>
         </div>
         <div id="quota-policy" class="quota-policy"></div>
         <div class="quota-table" role="table" aria-label="绘图额度">
           <div class="quota-row quota-head" role="row"><button type="button" class="quota-sort" data-quota-sort="user_id">用户 ID<span class="sort-indicator">↕</span></button><button type="button" class="quota-sort" data-quota-sort="status">状态<span class="sort-indicator">↕</span></button><button type="button" class="quota-sort" data-quota-sort="quota">额度<span class="sort-indicator">↕</span></button><button type="button" class="quota-sort" data-quota-sort="last_refresh_date">刷新日期<span class="sort-indicator">↕</span></button><button type="button" class="quota-sort" data-quota-sort="last_checkin_date">签到日期<span class="sort-indicator">↕</span></button></div>
           <div id="quota-list"><p class="empty">正在读取额度……</p></div>
         </div>
-        <div class="quota-footer"><span id="quota-count">0 条记录</span><button id="save-quotas" type="button" disabled>保存额度</button></div>
+        <div class="quota-footer"><span id="quota-count">0 条记录</span><div class="quota-footer-actions"><button id="save-quotas" type="button" disabled>保存额度</button></div></div>
       </div>
     </section>
   </main>

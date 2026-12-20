@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-try:
-    from astrbot.api import logger
-except ImportError:  # 纯逻辑测试环境
-    import logging
-
-    logger = logging.getLogger(__name__)
+from ..log_throttle import log
 
 
 import hashlib
@@ -115,10 +110,11 @@ class PersonaStore:
         return path
 
     def list_tasks(self, limit: int = 30) -> list[dict]:
-        """最近的任务清单（按 updated_at 倒序）。
+        """
+        最近的任务清单（按 updated_at 倒序）。
 
-        只读 ``task.json``：不含图片内容，也不含用户/Bot/群/Persona 身份字段
-        （manifest 本身已去身份化）。
+        只读 ``task.json``：不含图片内容，
+        也不含用户/Bot/群/Persona 身份字段（manifest 本身已去身份化）。
         """
         try:
             directories = [path for path in self.task_cache.iterdir() if path.is_dir()]
@@ -168,10 +164,12 @@ class PersonaStore:
         return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
     def _load_summaries(self) -> dict[str, dict]:
-        """读摘要文件。
+        """
+        读摘要文件。
 
-        只有「文件不存在」才算空；**解析失败必须抛**——返回空字典会让下一次
-        set_summary 把整份文件覆盖成单条，其余角色的摘要永久丢失。
+        只有「文件不存在」才算空；
+        **解析失败必须抛**——返回空字典会让下一次 set_summary 把整份文件覆盖成单条，
+        其余角色的摘要永久丢失。
         """
         try:
             raw = self.summaries.read_text("utf-8")
@@ -203,7 +201,7 @@ class PersonaStore:
             try:
                 temporary.unlink(missing_ok=True)
             except OSError as exc:
-                logger.debug(
+                log("debug",
                     "[Imago] 清理临时文件失败 path=%s type=%s",
                     temporary.name, type(exc).__name__,
                 )
@@ -225,13 +223,14 @@ class PersonaStore:
             try:
                 temporary.unlink(missing_ok=True)
             except OSError as exc:
-                logger.debug(
+                log("debug",
                     "[Imago] 清理临时文件失败 path=%s type=%s",
                     temporary.name, type(exc).__name__,
                 )
 
     def get_summary(self, persona_id: str, prompt: str) -> dict | None:
-        """取已保存的外观摘要。
+        """
+        取已保存的外观摘要。
 
         摘要只认用户显式操作（WebUI 重建/保存、`/imago summary-rebuild`）：
         Persona Prompt 变化或参考图增删都不会让它失效，避免「没动它就没了」。
@@ -288,14 +287,14 @@ class PersonaStore:
         return self.references / safe_component(persona_id)
 
     def persona_dir(self, persona_id: str, *, create: bool = True) -> Path:
-        """Persona 目录：优先可读名（如 ``persona_demo``），并自动迁移旧的哈希目录。
+        """
+        Persona 目录：优先可读名（如 ``persona_demo``），并自动迁移旧的哈希目录。
 
-        目录里的 ``persona.json`` 记录真实 persona_id；同名但不同 id（可读名冲突）时
-        退回 ``名字-哈希``，避免两个人设共用同一个目录。
+        目录里的 ``persona.json`` 记录真实 persona_id；同名但不同 id（可读名冲突）
+        时退回 ``名字-哈希``，避免两个人设共用同一个目录。
 
-        ``create=False`` 是纯读路径：不建目录、不写 marker、不迁移旧目录——否则
-        「查一下某个人设」这种只读请求也会在数据目录里留下永久空目录，并让随后
-        「目录是否存在」的判断自我成立。
+        ``create=False`` 是纯读路径：不建目录、不写 marker、不迁移旧目录——否则「查一下某个人设」
+        这种只读请求也会在数据目录里留下永久空目录，并让随后「目录是否存在」的判断自我成立。
         """
         name = self._readable_name(persona_id)
         directory = self.references / name
@@ -321,10 +320,11 @@ class PersonaStore:
         return directory
 
     def migrate_legacy_dirs(self) -> None:
-        """把早期用十六进制哈希命名的 Persona 目录改名成可读名（启动时做一次）。
+        """
+        把早期用十六进制哈希命名的 Persona 目录改名成可读名（启动时做一次）。
 
-        旧目录名是 persona_id 的 UTF-8 十六进制；解出来就能还原人名。目标已存在时
-        跳过，失败也不影响启动（目录名只影响可读性）。
+        旧目录名是 persona_id 的 UTF-8 十六进制；解出来就能还原人名。目标已存在时跳过，
+        失败也不影响启动（目录名只影响可读性）。
         """
         try:
             directories = [path for path in self.references.iterdir() if path.is_dir()]
@@ -388,10 +388,11 @@ class PersonaStore:
             return []
 
     def create_local_persona(self, name: str) -> dict[str, object]:
-        """手动新增本地角色：只建目录（目录名即角色名），不涉及人设 prompt。
+        """
+        手动新增本地角色：只建目录（目录名即角色名），不涉及人设 prompt。
 
-        同名目录已存在时按幂等处理，直接返回。人设那边以后出现同名 persona 时，
-        角色名会对上，素材与摘要沿用本地这份，等于自动合并。
+        同名目录已存在时按幂等处理，直接返回。人设那边以后出现同名 persona 时，角色名会对上，
+        素材与摘要沿用本地这份，等于自动合并。
         """
         text = str(name or "").strip()
         if not text:

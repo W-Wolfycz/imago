@@ -7,10 +7,12 @@ from zoneinfo import ZoneInfo
 
 
 def day_key(timezone_name: str, now: datetime | None = None) -> tuple[str, bool]:
-    """按给定时区取 ISO 日期键，返回 ``(日期, 时区是否解析失败)``。
+    """
+    按给定时区取 ISO 日期键，返回 ``(日期, 时区是否解析失败)``。
 
-    时区为空或非法时回落到本地时区，并把失败标记交给调用方——静默回落会让日切
-    错位（额度刷新与每日签到按错误的"今天"计算，差几小时就可能多领或漏领）。
+    时区为空或非法时回落到本地时区，
+    并把失败标记交给调用方——静默回落会让日切错位（额度刷新与每日签到按错误的"今天"计算，
+    差几小时就可能多领或漏领）。
     """
     text = str(timezone_name or "").strip()
     if text:

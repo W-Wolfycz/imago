@@ -1,8 +1,9 @@
-"""任务调度器的单元测试。
+"""
+任务调度器的单元测试。
 
 组织方式：**一个被测函数一个测试**，测试内用 `subTest` 或多段断言跑多组输入。
-被测对象是 `TaskScheduler` 的 `_request_for_attempt` / `_generate` / `_execute`
-与查询接口；`submit`、`close` 只作为驱动手段，不单独建测试（改错跑一遍就挂）。
+被测对象是 `TaskScheduler` 的 `_request_for_attempt` / `_generate` / `_execute` 与查询接口；
+`submit`、`close` 只作为驱动手段，不单独建测试（改错跑一遍就挂）。
 """
 
 import asyncio
@@ -25,7 +26,8 @@ class DummySession:
 
 @contextmanager
 def _install_adapter(adapter_cls):
-    """临时替换 `custom_endpoint` 适配器，退出时还原。
+    """
+    临时替换 `custom_endpoint` 适配器，退出时还原。
 
     这段替换/还原原先在每个用例里抄了一遍，抽出来避免漏还原污染后续用例。
     """
@@ -61,13 +63,9 @@ def _scheduler(*, providers=(), runner=None, timeout=30):
 
 class RequestForAttemptTests(unittest.TestCase):
     def test_request_for_attempt(self):
-        """测 `TaskScheduler._request_for_attempt`：按名额采样参考图并写分配结果。
-
-        改错会怎样：分组被当成全池随机抽样，名额全被图多的角色占满、另一个角色一张都
-        进不去（出图少人不报错）；`limit=0` 被当成"0 张"，人设参考图静默缩水。
-
-        覆盖分支：分组配额、配额不足按顺序、无分组按预算采样、显式图占满预算、
-        纯人设追加身份后缀、`limit=0` 全量保留。
+        """
+        `TaskScheduler._request_for_attempt` 把分组当全池抽样会让某个角色一张都进不去，
+        `limit=0` 当 0 张会让人设参考图静默缩水。
         """
         with patch.object(
             scheduler_module.random, "sample", side_effect=lambda items, count: items[:count],
@@ -144,13 +142,9 @@ class RequestForAttemptTests(unittest.TestCase):
 
 class GenerateTests(unittest.IsolatedAsyncioTestCase):
     async def test_generate(self):
-        """测 `TaskScheduler._generate`：挑节点、处理主节点与异常分类。
-
-        改错会怎样：停用节点仍被调度（"临时禁用"变成无效开关）；主节点配置无效时流量
-        走错节点；把程序错误当网络错误重试＝掩盖 bug 并重复扣额。
-
-        覆盖分支：停用节点跳过、主节点优先、主节点无效回落第一个、网络类错误换模型、
-        程序错误直接上抛。
+        """
+        `TaskScheduler._generate` 停用节点仍被调度或把程序错误当网络错误重试，
+        都只在出图结果和账单里体现。
         """
         attempted = []
 
@@ -164,6 +158,8 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
                     raise scheduler_module._AiohttpClientError("boom")
                 if self.config.model == "buggy":
                     raise TypeError("adapter bug")
+                if self.config.model == "timeout_model":
+                    raise asyncio.TimeoutError()
                 return [ImageResult(data=b"image")]
 
         with _install_adapter(Adapter):
@@ -222,18 +218,36 @@ class GenerateTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await scheduler.close()
 
+            # [6] 节点超时：包装成带原因的 ProviderError 后继续尝试下一模型
+            attempted.clear()
+            scheduler = _scheduler(providers=(
+                _provider(model="timeout_model", available_models=("ok",), timeout=5),
+            ))
+            try:
+                results = await scheduler._generate(DrawTask("timeout-first", "umo", GenerationRequest("x")))
+                self.assertEqual(len(results), 1)
+                self.assertEqual(attempted, ["timeout_model", "ok"])
+            finally:
+                await scheduler.close()
+
+            # [7] 全部节点超时：保留原始 TimeoutError 语义，attempt_errors 按原类型记录
+            attempted.clear()
+            scheduler = _scheduler(providers=(
+                _provider(model="timeout_model", timeout=5),
+            ))
+            try:
+                task = DrawTask("timeout-all", "umo", GenerationRequest("x"))
+                with self.assertRaises(asyncio.TimeoutError):
+                    await scheduler._generate(task)
+                self.assertEqual(attempted, ["timeout_model"])
+                self.assertEqual(task.runtime["attempt_errors"], ["node:timeout_model:TimeoutError"])
+            finally:
+                await scheduler.close()
+
 
 class ExecuteTests(unittest.IsolatedAsyncioTestCase):
     async def test_execute(self):
-        """测 `TaskScheduler._execute`：任务状态机的终态判定。
-
-        改错会怎样：状态记错（失败记成成功、投递失败记成生成失败）会让页面与重试逻辑
-        全错；取参考图的 prepare 先于 Provider 执行，漏了会静默丢参考图；关停不取消＝
-        任务悬挂。
-
-        覆盖分支：排队超时、prepare 先于 Provider、runner 失败→FAILED、关停→CANCELLED、
-        runner 抛异常时记 terminal_notice 且终态仍落 FINISHED。
-        """
+        """`TaskScheduler._execute` 状态记错或 prepare 晚于 Provider，会静默丢参考图或误报终态。"""
         # [1] 排队超时：created_at 早于窗口时不该调用 Provider
         provider_called = []
         finished = asyncio.Event()
@@ -357,13 +371,7 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
 
 class QueryTests(unittest.IsolatedAsyncioTestCase):
     async def test_query(self):
-        """测 `TaskScheduler.query`：按会话归属查任务，并在窗口过期后不再返回。
-
-        改错会怎样：终态任务过早移除＝同一条消息能二次提交（重复扣额度）；永不清理＝
-        内存增长；归属条件漏判＝能看到别的会话/别人的任务。
-
-        覆盖分支：归属不匹配（umo / owner / bot 实例）、窗口内可查到、窗口过期后消失。
-        """
+        """`TaskScheduler.query` 归属漏判能看到别人的任务，终态移除过早则同一条消息可二次提交。"""
         key = {"umo": "umo", "owner_user_id": "u", "bot_instance_id": "b"}
         scheduler = _scheduler(providers=())
         try:
